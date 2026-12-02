@@ -1,15 +1,15 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import type { AppCommand, AppSnapshot, PaneSessionPolicy } from '../src/app/types';
+import type { AppCommand, AppSnapshot } from '../src/app/types';
 import type { CatalogEntry, CatalogInstallation } from '../src/app/catalog-types';
-import { PaneSessionSummary } from './pane-session-choice';
+import { catalogCheckBinding } from '../src/app/catalog-types';
 import type { CatalogUpdateJob } from '../src/app/catalog-updates';
 import { AgentMark } from './agent-mark';
 import { CatalogInstallations, installationControlsBlocked } from './catalog-installations';
 import { CatalogCleanup } from './catalog-cleanup';
-import { CatalogPolicy, CatalogUpdateHistory, CatalogUpdateReviewFacts, catalogReviewBinding, catalogUpdateTargetMatches, UpdateExplanation } from './catalog-updates';
+import { CatalogPolicy, CatalogUpdateHistory, UpdateExplanation } from './catalog-updates';
 import { workspaceBusy } from './automation-settings';
-import { Badge, Button, Dialog, Notice } from './primitives';
+import { Badge, Button, Notice } from './primitives';
 import { localeFor, useLanguage } from './i18n';
 import { versionStatusLabel } from './install-status';
 
@@ -24,6 +24,8 @@ export type UpdateBlockReason='not_checked'|'checking'|'current'|'ahead'|'not_co
   |'inventory_checking'|'inventory_failed'|'no_selected_installation'|'owner_unverified'|'service_unavailable';
 export type UpdateAction={readonly kind:'update'|'review'|'progress'|'inspect';readonly reason:UpdateBlockReason|null};
 
+/** The current check alone decides the offer. A ready plan, left by the removed review flow or mid-way through the
+ * service's own one-click run, is never reviewed or reused here: Update always asks the service to start afresh. */
 export function catalogUpdateAction(entry:CatalogEntry,jobs:readonly CatalogUpdateJob[]):UpdateAction {
   if(jobs.some(job=>job.stage==='uncertain'))return {kind:'inspect',reason:null};
   if(jobs.some(job=>job.stage==='updating'))return {kind:'progress',reason:null};
@@ -31,7 +33,6 @@ export function catalogUpdateAction(entry:CatalogEntry,jobs:readonly CatalogUpda
   if(!entry.installed)return {kind:'update',reason:'no_selected_installation'};
   if(entry.inventoryStatus==='checking')return {kind:'update',reason:'inventory_checking'};
   if(entry.inventoryStatus==='failed')return {kind:'update',reason:'inventory_failed'};
-  if(jobs.some(job=>job.stage==='ready'))return {kind:'review',reason:null};
   switch(entry.lastCheck?.status){
     case 'available':return {kind:'update',reason:null};
     case 'checking':return {kind:'update',reason:'checking'};
@@ -43,7 +44,10 @@ export function catalogUpdateAction(entry:CatalogEntry,jobs:readonly CatalogUpda
   }
 }
 
-export function updateActionLabel(kind:UpdateAction['kind'],t:Translate):string {
+export function updateActionLabel(kind:UpdateAction['kind'],t:Translate,reason:UpdateBlockReason|null=null):string {
+  // Current and ahead are states, not offers, so the disabled control names the state.
+  if(kind==='update'&&reason==='current')return t('최신 버전','Up to date');
+  if(kind==='update'&&reason==='ahead')return t('설치 버전이 더 높음','Installed version is newer');
   return kind==='review'?t('업데이트','Update'):kind==='progress'?t('진행 상태 보기','View progress')
     :kind==='inspect'?t('과거 작업 보기','View past operation'):t('업데이트','Update');
 }
@@ -70,10 +74,11 @@ export function UpdateControl({action,blocked,target,onActivate}:{readonly actio
   const targetId=id+'-target';
   const navigational=action.kind==='progress'||action.kind==='inspect';
   const reason=action.reason??(blocked&&!navigational?'service_unavailable':null);
+  const settled=action.kind==='update'&&(action.reason==='current'||action.reason==='ahead');
   return <div className="update-control">
-    <Button data-action="update" data-update-kind={action.kind} data-reason={reason??undefined} tone="primary"
+    <Button data-action="update" data-update-kind={action.kind} data-reason={reason??undefined} tone={settled?'secondary':'primary'}
       aria-disabled={reason?true:undefined} aria-describedby={[target?targetId:'',reason?id:''].filter(Boolean).join(' ')||undefined}
-      onClick={()=>{if(!reason)onActivate();}}>{updateActionLabel(action.kind,t)}</Button>
+      onClick={()=>{if(!reason)onActivate();}}>{updateActionLabel(action.kind,t,action.reason)}</Button>
     <p className="update-target" id={targetId} data-update-target={target??''}><span className="muted">{t('대상','Target')}: </span><span className="path">{target??t('선택된 설치 없음','No selected installation')}</span></p>
     {reason&&<p className="update-reason" id={id}>{updateReasonText(reason,t)}</p>}
   </div>;
@@ -97,22 +102,16 @@ export function CatalogDashboardRow({entry,snapshot,guardSnapshot=snapshot,act,d
   const id=useId();
   const [tab,setTab]=useState<Tab|null>(null);
   const [pending,setPending]=useState(false);
-  const [waiting,setWaiting]=useState<{readonly ids:readonly string[];readonly server:string|undefined;readonly binding:string}|null>(null);
-  const [review,setReview]=useState<{readonly job:CatalogUpdateJob;readonly server:string|undefined;readonly binding:string;readonly checkedAt:number|null}|null>(null);
-  // Updates apply to open sessions by default; the review keeps the choice visible.
-  const [paneSessions,setPaneSessions]=useState<PaneSessionPolicy>('restart-all');
+  // The service answers before its background refresh, check and plan reach the page. Until this card's update state
+  // changes, the request already sent stands; a second click would only be refused as busy.
+  const [requested,setRequested]=useState<{readonly server:string|undefined;readonly state:string}|null>(null);
   const busy=useRef(false);
   const jobs=(snapshot.catalogUpdates??[]).filter(job=>job.catalogId===entry.id);
   const activeJob=jobs.find(job=>job.stage==='updating'||job.stage==='uncertain');
-  const ready=[...jobs].reverse().find(job=>job.stage==='ready');
-  const current=review&&jobs.find(job=>job.id===review.job.id);
-  const binding=catalogReviewBinding(entry);
-  const stale=!!review&&(!current||current.stage!=='ready'||JSON.stringify(current)!==JSON.stringify(review.job)
-    ||review.server!==snapshot.serverInstance||review.binding!==binding
-    ||!catalogUpdateTargetMatches(entry,review.job)||entry.installed?.version!==review.job.beforeVersion||!!activeJob);
-  const globalBusy=workspaceBusy(guardSnapshot);
-  const blocked=disabled||globalBusy||snapshot.service!=='ready'||pending||!!waiting||!!activeJob||!entry.installed||entry.inventoryStatus==='checking'||entry.inventoryStatus==='failed';
   const check=entry.lastCheck;
+  const updateState=JSON.stringify([jobs.map(job=>[job.id,job.stage,job.revision]),entry.inventoryStatus??null,check?.status??null,check?.checkedAt??null]);
+  const globalBusy=workspaceBusy(guardSnapshot);
+  const blocked=disabled||globalBusy||snapshot.service!=='ready'||pending||!!requested||!!activeJob||!entry.installed||entry.inventoryStatus==='checking'||entry.inventoryStatus==='failed';
   const unsupported=entry.updateSupport?.kind==='unsupported'||check?.status==='unsupported';
   const status=check?.status??'unchecked';
   const action=catalogUpdateAction(entry,jobs);
@@ -125,28 +124,24 @@ export function CatalogDashboardRow({entry,snapshot,guardSnapshot=snapshot,act,d
   const stamp=(at:number|null|undefined)=>at==null?t('아직 없음','Not yet'):new Date(at).toLocaleString(localeFor(language));
   const selected=entry.installations?.find(row=>row.id===entry.selectedInstallationId)??null;
   const latest=check&&['available','current','ahead','unknown'].includes(check.status)&&check.latestVersion?check.latestVersion:'—';
-  const outcome=activeJob??[...jobs].sort((a,b)=>b.updatedAt-a.updatedAt)[0];
-  const bulk=snapshot.catalogBulk?.items.find(item=>item.catalogId===entry.id);
+  // A ready plan is a step inside the service's run, never an outcome waiting on the user.
+  const outcome=activeJob??jobs.filter(job=>job.stage!=='ready').sort((a,b)=>b.updatedAt-a.updatedAt)[0];
+  const batchItem=snapshot.catalogBulk?.items.find(item=>item.catalogId===entry.id);
+  const planFailure=batchItem?.status==='failed'&&!batchItem.jobId&&batchItem.planBinding===catalogCheckBinding(entry)?batchItem.reason:null;
   const bulkActive=!!snapshot.catalogBulk&&['checking','planning','updating'].includes(snapshot.catalogBulk.stage);
-  const inlineStage=activeJob?.stage??(bulkActive?bulk?.status:undefined)??(check?.status==='checking'?'checking':undefined)??outcome?.stage??bulk?.status;
-  useEffect(()=>{
-    if(!waiting)return;
-    if(waiting.server!==snapshot.serverInstance||waiting.binding!==binding){setWaiting(null);return;}
-    const planned=jobs.find(job=>!waiting.ids.includes(job.id));
-    if(planned?.stage==='ready'){setReview({job:planned,server:waiting.server,binding:waiting.binding,checkedAt:entry.lastCheck?.checkedAt??null});setWaiting(null);}
-    else if(planned)setWaiting(null);
-  },[jobs,waiting,snapshot.serverInstance,binding,entry.lastCheck?.checkedAt]);
-  const plan=async()=>{
+  // A lookup item identifies the CLI family only. The service binds lastCheck to the selected installation.
+  const bulk=batchItem&&(batchItem.jobId||['ready','updating','completed','skipped','uncertain'].includes(batchItem.status)
+    ||(bulkActive&&batchItem.status==='checking'))?batchItem:undefined;
+  // Outside a running batch a ready item is a plan that never started, not a queued update.
+  const inlineStage=activeJob?.stage??(bulkActive?bulk?.status:undefined)??(check?.status==='checking'?'checking':undefined)??outcome?.stage??(bulk?.status==='ready'?undefined:bulk?.status);
+  useEffect(()=>{if(requested&&(requested.server!==snapshot.serverInstance||requested.state!==updateState))setRequested(null);},[requested,snapshot.serverInstance,updateState]);
+  // One click: the service re-reads the installation, checks latest, plans and starts, re-validating all of it, so the
+  // card sends no plan or revision. Manual updates restart open sessions once their work finishes; no per-click choice.
+  const update=async()=>{
     if(blocked||busy.current)return;
-    if(ready){setReview({job:ready,server:snapshot.serverInstance,binding,checkedAt:entry.lastCheck&&entry.lastCheck.latestVersion===ready.checkedVersion?entry.lastCheck.checkedAt:null});return;}
-    busy.current=true;setPending(true);setWaiting({ids:jobs.map(job=>job.id),server:snapshot.serverInstance,binding});
-    try{if(!await act({kind:'catalog-update-plan',catalogId:entry.id}))setWaiting(null);}
-    finally{busy.current=false;setPending(false);}
-  };
-  const confirm=async()=>{
-    if(!review||stale||blocked||busy.current)return;
     busy.current=true;setPending(true);
-    try{if(await act({kind:'catalog-update-confirm',jobId:review.job.id,revision:review.job.revision,paneSessions}))setReview(null);}
+    const sent={server:snapshot.serverInstance,state:updateState};
+    try{if(await act({kind:'catalog-update',catalogId:entry.id,paneSessions:'restart-all'}))setRequested(sent);}
     finally{busy.current=false;setPending(false);}
   };
   return <section className="cli-entry" data-catalog-id={entry.id}>
@@ -157,7 +152,7 @@ export function CatalogDashboardRow({entry,snapshot,guardSnapshot=snapshot,act,d
         <VersionEvidence installed={entry.installed?.version??versionStatusLabel(entry.installed?.versionStatus,t)} latest={latest} checkedAt={stamp(check?.checkedAt)}/>
       </div>
       <div className="cli-actions">
-        <UpdateControl action={action} blocked={blocked} target={selected?.path??entry.installed?.path??null} onActivate={()=>{if(action.kind==='progress'||action.kind==='inspect')setTab('history');else void plan();}}/>
+        <UpdateControl action={action} blocked={blocked} target={selected?.path??entry.installed?.path??null} onActivate={()=>{if(action.kind==='progress'||action.kind==='inspect')setTab('history');else void update();}}/>
         <Button data-action="catalog-check" disabled={blocked||entry.updateSupport?.kind==='unsupported'||status==='checking'} onClick={()=>void act({kind:'catalog-check',catalogId:entry.id})}>{t('최신 확인','Check latest')}</Button>
         <Button aria-expanded={tab!==null} aria-controls={id} onClick={()=>setTab(tab?null:'overview')}>{tab?t('상세 닫기','Close details'):t('상세 보기','Details')}</Button>
       </div>
@@ -166,13 +161,13 @@ export function CatalogDashboardRow({entry,snapshot,guardSnapshot=snapshot,act,d
         <div><dt>{t('자동 업데이트','Automatic updates')}</dt><dd><CatalogPolicy compact entry={entry} policies={snapshot.policies} act={act} disabled={disabled||globalBusy||snapshot.service!=='ready'} blocked={blocked}/></dd>{policy&&<dd>{t('다음 확인','Next check')}: {stamp(policy.nextCheckAt)}</dd>}</div>
       </dl>
       <div className="cli-inline-status" aria-live="polite" data-card-stage={inlineStage??status} data-card-job={outcome?.id}>
-        {inlineStage&&<p><strong>{inlineStage==='checking'?t('최신 버전 확인 중','Checking latest version'):inlineStage==='updating'?t('설치 업데이트 및 검증 중','Updating and verifying installation'):inlineStage==='ready'?t('업데이트 승인 대기','Awaiting update confirmation'):inlineStage==='completed'?t('검증된 설치 업데이트','Verified installation update'):inlineStage==='uncertain'?t('과거 업데이트 성공 미확인','Past update success unverified'):inlineStage==='failed'?t('이전 업데이트 실패','Previous update failed'):inlineStage==='archived-unverified'?t('성공 미확인으로 보관됨','Archived with success unverified'):labels[status]}</strong></p>}
+        {(inlineStage||(batchItem&&check))&&<p><strong>{inlineStage==='checking'?t('최신 버전 확인 중','Checking latest version'):inlineStage==='updating'?t('설치 업데이트 및 검증 중','Updating and verifying installation'):inlineStage==='ready'?t('업데이트 대기 중','Queued for update'):inlineStage==='completed'?t('검증된 설치 업데이트','Verified installation update'):inlineStage==='uncertain'?t('과거 업데이트 성공 미확인','Past update success unverified'):inlineStage==='failed'?t('이전 업데이트 실패','Previous update failed'):inlineStage==='archived-unverified'?t('성공 미확인으로 보관됨','Archived with success unverified'):labels[status]}</strong></p>}
         {outcome&&!bulkActive&&<p className="muted">{stamp(outcome.updatedAt)} · {t('당시 버전','Previous version')} {outcome.beforeVersion??'—'} · {t('현재 설치','Current installation')} <span data-current-installation-version="">{entry.installed?.version??'—'}</span>{outcome.stage==='completed'&&<> · {t('검증된 결과','Verified result')} <span data-verified-version="">{outcome.installedVersion??'—'}</span></>}</p>}
         {(outcome?.failure||check?.failure||bulk?.reason)&&<UpdateExplanation code={outcome?.failure??check?.failure??bulk?.reason??'bulk_check_failed'}/>}
+        {planFailure&&<div data-plan-failure={planFailure}><strong>{t('일괄 업데이트 준비 실패','Batch update preparation failed')}</strong><div><UpdateExplanation code={planFailure}/></div></div>}
         {outcome?.stage==='uncertain'&&tab!=='history'&&<><p className="muted">{t('현재 설치를 확인한 뒤 성공 미확인으로 보관하면 잠금을 해제하고 새 업데이트를 실행할 수 있습니다. 과거 성공을 증명하거나 설치를 다시 실행하지 않습니다.','Check the current installation, then archive the unverified outcome to release the lock and review a fresh update. This does not prove past success or replay an installer.')}</p><CatalogUpdateHistory snapshot={snapshot} guardSnapshot={guardSnapshot} jobIds={[outcome.id]} act={act} disabled={disabled} actionsOnly/></>}
       </div>
     </div>
-    {waiting&&<Notice>{t('설치 출처와 업데이트 대상을 확인 중입니다.','Checking installation source and update target.')}<Button onClick={()=>setWaiting(null)}>{t('닫기','Close')}</Button></Notice>}
     {routes&&<div className="cli-routes"><p className="eyebrow">{t('같은 CLI의 다른 업데이트 경로','Other update routes for this CLI')}</p>{routes}</div>}
     {tab&&<div className="cli-detail" id={id}>
       <div className="detail-tabs" role="tablist" aria-label={entry.name+' '+t('상세','details')}>{tabs.map((key,index)=><button key={key} type="button" role="tab" id={id+'-'+key} aria-selected={tab===key} aria-controls={id+'-panel'} tabIndex={tab===key?0:-1} onClick={()=>setTab(key)} onKeyDown={event=>{
@@ -190,13 +185,5 @@ export function CatalogDashboardRow({entry,snapshot,guardSnapshot=snapshot,act,d
         </>:tab==='installations'?<CatalogCleanup entry={entry} snapshot={guardSnapshot} act={act} disabled={disabled||globalBusy||installationControlsBlocked(entry,guardSnapshot,{automation:false})}/>:tab==='sessions'?sessions:tab==='history'?history:automation}
       </div>
     </div>}
-    {review&&<Dialog title={t(entry.name+'를 업데이트할까요?','Update '+entry.name+'?')} onClose={()=>setReview(null)}>
-      <p className="update-change"><span data-version="installed">{review.job.beforeVersion??t('미확인','Unknown')}</span> → <strong data-version="checked-latest">{review.job.checkedVersion??t('최신','latest')}</strong></p>
-      <p className="muted">{t('공식 배포처의 최신 버전을 설치하고 설치된 버전을 확인합니다.','Installs the latest official release and verifies the installed version.')}</p>
-      <details><summary>{t('자세히','Details')}</summary><CatalogUpdateReviewFacts job={review.job} checkedAt={review.checkedAt}/></details>
-      <PaneSessionSummary name="catalog-update-pane-sessions" value={paneSessions} disabled={blocked||stale} onChange={setPaneSessions}/>
-      {stale&&<Notice tone="warning">{t('설치 또는 계획이 바뀌었습니다. 닫고 다시 여세요.','The installation or plan changed. Close and open it again.')}</Notice>}
-      <div className="cluster"><Button onClick={()=>setReview(null)}>{t('취소','Cancel')}</Button><Button data-action="catalog-update-confirm" tone="primary" disabled={blocked||stale} onClick={()=>void confirm()}>{t('업데이트','Update')}</Button></div>
-    </Dialog>}
   </section>;
 }

@@ -1,8 +1,9 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
-import { attachWorker, discoverWorker, serveWorker, startWorker, stopWorker, WorkerError, WorkerShutdownError } from "../../src/service/worker";
+import { attachWorker, discoverWorker, serveWorker, startWorker, stopWorker, unsupportedDomainHandler, WorkerError, WorkerShutdownError } from "../../src/service/worker";
 import type { WorkerOwner } from "../../src/service/worker";
 import { requestPrivateSocket } from "../../src/service/socket";
 import type { Job, ServiceRequest } from "../../src/protocol";
@@ -204,6 +205,86 @@ test("actual child control stop exits zero after owner resource retirement", asy
     }
   }
 });
+
+test("stop observes inode retirement after its acknowledgement even without watch notifications", async () => {
+  const release = Promise.withResolvers<void>();
+  const path = directory(), registry = join(path, "owner.json");
+  const replacement = join(dirname(path), "replacement-owner");
+  writeFileSync(replacement, "replacement owner", { mode: 0o600 });
+  const replacementInode = lstatSync(replacement).ino;
+  const worker = serveWorker(path, unsupportedDomainHandler, async () => {
+    await release.promise;
+    renameSync(replacement, registry);
+  });
+  const originalInode = lstatSync(registry).ino;
+  const watch = fs.watch;
+  const silent = spyOn(fs, "watch").mockImplementation(path => watch(path, () => {}));
+  const json = Response.prototype.json;
+  const acknowledgement = spyOn(Response.prototype, "json").mockImplementation(async function (this: Response) {
+    const body = await json.call(this);
+    // Retire the real files one event-loop turn after the client consumes the receipt.
+    setImmediate(release.resolve);
+    return body;
+  });
+  try {
+    await bounded(stopWorker(worker.owner));
+    expect(readdirSync(path)).toEqual(["owner.json"]);
+    expect(lstatSync(registry).ino).toBe(replacementInode);
+    expect(replacementInode).not.toBe(originalInode);
+    expect(readFileSync(registry, "utf8")).toBe("replacement owner");
+  } finally {
+    acknowledgement.mockRestore();
+    silent.mockRestore();
+    release.resolve();
+    await worker.stop();
+    rmSync(path, { recursive: true, force: true });
+  }
+});
+
+test("a missing stop acknowledgement times out after one request and preserves every original inode", async () => {
+  const path = directory(), worker = serveWorker(path, unsupportedDomainHandler);
+  const identity = worker.owner, savedControl = join(path, "original-control");
+  renameSync(identity.controlPath, savedControl);
+  const release = Promise.withResolvers<void>(), requests: unknown[] = [];
+  const silent = Bun.serve({ unix: identity.controlPath, async fetch(request) {
+    requests.push(await request.json());
+    await release.promise;
+    return Response.json(identity);
+  } });
+  chmodSync(identity.controlPath, 0o600);
+  const paths = [identity.socketPath, identity.controlPath, identity.tokenPath, join(path, "owner.json")];
+  const inodes = () => paths.map(file => lstatSync(file).ino);
+  const original = inodes();
+  try {
+    await expect(stopWorker(identity)).rejects.toMatchObject({ name: "WorkerError", code: "startup_failed" });
+    expect(requests).toEqual([{ action: "stop", incarnation: identity.incarnation, pid: identity.pid,
+      executableRealpath: identity.executableRealpath, token: readFileSync(identity.tokenPath, "utf8") }]);
+    expect(inodes()).toEqual(original);
+  } finally {
+    release.resolve();
+    await silent.stop(true);
+    renameSync(savedControl, identity.controlPath);
+    await worker.stop();
+  }
+}, 8000);
+
+test("stop rejects an acknowledged shutdown when an owned inode remains at the deadline", async () => {
+  const release = Promise.withResolvers<void>();
+  const path = directory(), registry = join(path, "owner.json");
+  const worker = serveWorker(path, unsupportedDomainHandler, async () => {
+    for (const name of ["service.sock", "capability", "control.sock"]) unlinkSync(join(path, name));
+    await release.promise;
+  });
+  const inode = lstatSync(registry).ino;
+  try {
+    await expect(stopWorker(worker.owner)).rejects.toMatchObject({ code: "startup_failed" });
+    expect(readdirSync(path)).toEqual(["owner.json"]);
+    expect(lstatSync(registry).ino).toBe(inode);
+  } finally {
+    release.resolve();
+    await worker.stop();
+  }
+}, 8000);
 
 test("actual default child acquires PATH sources and both core roots without a preseeded registry", async () => {
   // Given: task-owned executable references and metadata-only core sources.

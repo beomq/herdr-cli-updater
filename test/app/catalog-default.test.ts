@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { applyDefaultSwitch, defaultSwitchPlanSchema, isDefaultSwitchConfigured, planDefaultSwitch } from '../../src/app/catalog-default';
 import type { CatalogInstallation } from '../../src/app/catalog-types';
@@ -52,6 +52,73 @@ test('dispatch links preserve sources and private backups and report removed dat
     expect((await f.shell()).split('\n')).toEqual([f.dispatch,'maki 1.2.3']);
     rmSync(f.directory,{recursive:true});
     await expect(f.shell()).rejects.toThrow();
+    expect(isDefaultSwitchConfigured(plan)).toBe(false);
+  }finally{f.close();}
+});
+
+test('configured status reads no target contents while planning still reads them',async()=>{
+  const f=fixture();try{
+    const plan=f.plan();await applyDefaultSwitch(plan,f.applyOptions);
+    // Scope filesystem instrumentation to a child so other tests keep native filesystem bindings.
+    const probe=Bun.spawnSync([process.execPath,'-e',`
+      import fs from 'node:fs';
+      import { mock } from 'bun:test';
+      const [modulePath, optionsJson, planJson]=process.argv.slice(1);
+      const options=JSON.parse(optionsJson),plan=JSON.parse(planJson),target=fs.statSync(plan.executable);
+      const read=fs.readFileSync,open=fs.openSync;
+      let reads=0,replaceOnOpen=false;
+      mock.module('node:fs',()=>({...fs,readFileSync(input,...args){
+        const stat=typeof input==='number'?fs.fstatSync(input):fs.statSync(input);
+        if(stat.dev===target.dev&&stat.ino===target.ino)reads++;
+        return read(input,...args);
+      },openSync(path,...args){
+        const fd=open(path,...args);
+        if(replaceOnOpen&&path===plan.executable){
+          fs.renameSync(path,path+'.old');
+          fs.writeFileSync(path,'replacement',{mode:0o755});
+          replaceOnOpen=false;
+        }
+        return fd;
+      }}));
+      const {planDefaultSwitch,isDefaultSwitchConfigured}=await import(modulePath);
+      planDefaultSwitch(options);
+      const planReads=reads;
+      const samples=[1,64].map(mib=>{
+        fs.truncateSync(plan.executable,mib*1024*1024);
+        reads=0;
+        return {configured:isDefaultSwitchConfigured(plan),reads};
+      });
+      replaceOnOpen=true;
+      const configuredAfterReplacement=isDefaultSwitchConfigured(plan);
+      console.log(JSON.stringify({planReads,samples,configuredAfterReplacement,replaced:!replaceOnOpen}));
+    `,import.meta.resolve('../../src/app/catalog-default.ts'),JSON.stringify(f.options),JSON.stringify(plan)]);
+    expect(probe.stderr.toString()).toBe('');
+    expect(probe.exitCode).toBe(0);
+    const result=JSON.parse(probe.stdout.toString());
+    expect(result.planReads).toBeGreaterThan(0);
+    expect(result.samples).toEqual([{configured:true,reads:0},{configured:true,reads:0}]);
+    expect(result.replaced).toBe(true);
+    expect(result.configuredAfterReplacement).toBe(false);
+  }finally{f.close();}
+});
+
+test.each(['non-executable','hardlink','oversize','directory','receipt','startup'] as const)('configured status rejects a changed %s',async(kind)=>{
+  const f=fixture();try{
+    const plan=f.plan();await applyDefaultSwitch(plan,f.applyOptions);
+    if(kind==='non-executable')chmodSync(f.target,0o600);
+    if(kind==='hardlink')linkSync(f.target,join(f.root,'another-name'));
+    if(kind==='oversize')truncateSync(f.target,512_000_001);
+    if(kind==='directory'){rmSync(f.target);mkdirSync(f.target);}
+    if(kind==='receipt')writeFileSync(join(f.directory,'dispatch/bin/.maki.target'),f.source);
+    if(kind==='startup')writeFileSync(join(f.home,'.zprofile'),'# changed startup file\n');
+    expect(isDefaultSwitchConfigured(plan)).toBe(false);
+  }finally{f.close();}
+});
+
+test.skipIf(process.getuid?.()===0)('configured status requires the selected executable to open for reading',async()=>{
+  const f=fixture();try{
+    const plan=f.plan();await applyDefaultSwitch(plan,f.applyOptions);
+    chmodSync(f.target,0o111);
     expect(isDefaultSwitchConfigured(plan)).toBe(false);
   }finally{f.close();}
 });

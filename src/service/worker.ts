@@ -1,6 +1,6 @@
 import { fork } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, watch, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { pathToFileURL } from "node:url";
@@ -76,11 +76,11 @@ export function discoverWorker(directory = defaultWorkerDirectory): WorkerOwner 
   privateFile(join(directory, "owner.json"), 0o600);
   return owner(JSON.parse(readFileSync(join(directory, "owner.json"), "utf8")), directory);
 }
-async function control(expected: WorkerOwner, action: "status" | "stop"): Promise<WorkerOwner> {
+async function control(expected: WorkerOwner, action: "status" | "stop", signal = AbortSignal.timeout(5000)): Promise<WorkerOwner> {
   privateFile(expected.tokenPath, 0o600);
   privateFile(expected.controlPath, 0o600);
   const response = await fetch("http://worker/lifecycle", {
-    unix: expected.controlPath, method: "POST", signal: AbortSignal.timeout(5000),
+    unix: expected.controlPath, method: "POST", signal,
     body: JSON.stringify({ action, incarnation: expected.incarnation, pid: expected.pid,
       executableRealpath: expected.executableRealpath,
       token: readFileSync(expected.tokenPath, "utf8") }),
@@ -100,27 +100,21 @@ export async function attachWorker(directory = defaultWorkerDirectory) {
 export async function stopWorker(identity: WorkerOwner): Promise<void> {
   const paths = [identity.socketPath, identity.tokenPath, identity.controlPath, join(identity.directory, "owner.json")];
   const owned = paths.map(path => ({ path, stat: lstatSync(path) }));
-  const removed = Promise.withResolvers<void>();
+  const deadline = performance.now() + 5000;
   const signal = AbortSignal.timeout(5000);
-  const retired = () => {
-    if (owned.every(({ path, stat }) => {
-      const current = lstatSync(path, { throwIfNoEntry: false });
-      return !current || current.dev !== stat.dev || current.ino !== stat.ino;
-    })) removed.resolve();
-  };
-  const watchers = [watch(dirname(identity.directory), retired), watch(identity.directory, retired),
-    watch(identity.tokenPath, retired), watch(join(identity.directory, "owner.json"), retired)];
-  const abort = () => removed.reject(new WorkerError("startup_failed"));
-  signal.addEventListener("abort", abort, { once: true });
-  // Observe file retirement before triggering shutdown. No PID kill or retry.
-  try {
-    await Promise.all([control(identity, "stop").then(() => { retired(); }, error => {
-      removed.reject(error);
-      throw error;
-    }), removed.promise]);
-  } finally {
-    for (const watcher of watchers) watcher.close();
-    signal.removeEventListener("abort", abort);
+  try { await control(identity, "stop", signal); }
+  catch (error) {
+    if (signal.aborted && error === signal.reason) throw new WorkerError("startup_failed");
+    throw error;
+  }
+  // An authenticated receipt can precede cleanup. File notifications can be lost.
+  while (owned.some(({ path, stat }) => {
+    const current = lstatSync(path, { throwIfNoEntry: false });
+    return current?.dev === stat.dev && current.ino === stat.ino;
+  })) {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) throw new WorkerError("startup_failed");
+    await Bun.sleep(Math.min(25, Math.ceil(remaining)));
   }
 }
 

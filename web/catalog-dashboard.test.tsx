@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import type { AppSnapshot } from '../src/app/types';
 import type { CatalogCheck, CatalogEntry } from '../src/app/catalog-types';
 import type { CatalogUpdateJob } from '../src/app/catalog-updates';
+import type { CatalogBulk } from '../src/app/catalog-bulk';
 import type { Installation } from '../src/protocol';
 import { CatalogDashboardRow, catalogUpdateAction } from './catalog-dashboard';
 import { engineUpdateAction } from './dashboard';
@@ -11,7 +12,8 @@ import { Surface } from './app';
 const entry=(fields:Partial<CatalogEntry>={}):CatalogEntry=>({id:'codex',name:'Codex',description:{ko:'',en:''},executable:'codex',sourceUrl:'https://example.test',method:'npm',availability:'installable',reason:null,
   installed:{path:'/fixture/codex',version:'1.0.0',managed:false},...fields});
 const check=(status:CatalogCheck['status'],latestVersion:string|null='2.0.0'):CatalogCheck=>({status,latestVersion,checkedAt:10,failure:status==='failed'?'latest_network':null});
-const job=(stage:CatalogUpdateJob['stage']):CatalogUpdateJob=>({id:'job-'+stage,requestId:'request',catalogId:'codex',revision:1,stage,target:{kind:'owned',target:'/fixture',executable:'/fixture/codex',fingerprint:'fingerprint',preserve:[]},createdAt:0,updatedAt:0,beforeVersion:'1.0.0',installedVersion:null,failure:null});
+// Plans record the installed version and the checked latest they were made against.
+const job=(stage:CatalogUpdateJob['stage'],fields:Partial<CatalogUpdateJob>={}):CatalogUpdateJob=>({id:'job-'+stage,requestId:'request',catalogId:'codex',revision:1,stage,target:{kind:'owned',target:'/fixture',executable:'/fixture/codex',fingerprint:'fingerprint',preserve:[]},createdAt:0,updatedAt:0,beforeVersion:'1.0.0',checkedVersion:'2.0.0',installedVersion:null,failure:null,...fields});
 const snapshot=(catalog:CatalogEntry,fields:Partial<AppSnapshot>={}):AppSnapshot=>({revision:1,service:'ready',failure:null,installations:[],managed:[],external:[],operations:[],policies:[],observedAt:1,catalog:[catalog],...fields});
 const row=(catalog:CatalogEntry,jobs:readonly CatalogUpdateJob[]=[],disabled=false)=>renderToStaticMarkup(<CatalogDashboardRow entry={catalog} snapshot={snapshot(catalog,{catalogUpdates:[...jobs]})} act={async()=>true} disabled={disabled} sessions={null} history={null} automation={null}/>);
 const updateButton=(markup:string)=>{const found=markup.match(/<button[^>]*data-action="update"[^>]*>/g)??[];expect(found).toHaveLength(1);return found[0]!;};
@@ -31,14 +33,94 @@ test('every catalog check and job state maps to one deterministic update action 
     [entry({inventoryStatus:'checking',lastCheck:check('available')}),[],'update','inventory_checking'],
     [entry({inventoryStatus:'failed',lastCheck:check('available')}),[],'update','inventory_failed'],
     [entry({installed:null,lastCheck:check('available')}),[],'update','no_selected_installation'],
-    [entry({lastCheck:check('available')}),[job('ready')],'review',null],
+    [entry({lastCheck:check('available')}),[job('ready')],'update',null],
     [entry({lastCheck:check('current','1.0.0')}),[job('updating')],'progress',null],
     [entry({lastCheck:check('available')}),[job('ready'),job('uncertain')],'inspect',null],
   ];
   for(const [catalog,jobs,kind,reason] of cases)expect(catalogUpdateAction(catalog,jobs)).toEqual({kind,reason} as never);
 });
 
-test('update stays discoverable for blocked states but only an available check can request a plan',()=>{
+test('no ready plan, old or matching, changes the update action; the current check alone decides it',()=>{
+  const failed={path:'/fixture/codex',version:null,versionStatus:'failed',managed:false} as const;
+  const other={kind:'owned',target:'/other',executable:'/other/codex',fingerprint:'fingerprint',preserve:[]} as const;
+  const cases:readonly (readonly [string,CatalogEntry,CatalogUpdateJob,string,string|null])[]=[
+    ['current, plan made before an older install',entry({installed:{path:'/fixture/codex',version:'0.18.12',managed:false},lastCheck:check('current','0.18.12')}),job('ready',{beforeVersion:'0.16.4',checkedVersion:null}),'update','current'],
+    ['current, plan for the same version',entry({installed:{path:'/fixture/codex',version:'1.3.0',managed:false},lastCheck:check('current','1.3.0')}),job('ready',{beforeVersion:'1.3.0',checkedVersion:null}),'update','current'],
+    ['ahead',entry({lastCheck:check('ahead','0.9.0')}),job('ready'),'update','ahead'],
+    ['not comparable',entry({lastCheck:check('unknown','nightly')}),job('ready'),'update','not_comparable'],
+    ['latest check failed',entry({lastCheck:check('failed',null)}),job('ready'),'update','check_failed'],
+    ['latest check running',entry({lastCheck:check('checking',null)}),job('ready'),'update','checking'],
+    ['latest not checked',entry(),job('ready'),'update','not_checked'],
+    ['installed version failed, recorded plan',entry({installed:failed,lastCheck:check('unknown','2.1.306')}),job('ready',{beforeVersion:'2.1.303',checkedVersion:'2.1.304'}),'update','not_comparable'],
+    ['installed version failed, plan without a version',entry({installed:failed,lastCheck:check('unknown','2.0.0')}),job('ready',{beforeVersion:null}),'update','not_comparable'],
+    ['plan checked an older latest',entry({lastCheck:check('available','2.1.0')}),job('ready'),'update',null],
+    ['plan from another installed version',entry({lastCheck:check('available')}),job('ready',{beforeVersion:'0.9.0'}),'update',null],
+    ['plan for another selected installation',entry({selectedInstallationId:'copy-a',lastCheck:check('available')}),job('ready',{installationId:'copy-b'}),'update',null],
+    ['plan for another executable',entry({lastCheck:check('available')}),job('ready',{target:other}),'update',null],
+    ['matching plan',entry({lastCheck:check('available')}),job('ready'),'update',null],
+  ];
+  expect(cases.map(([name,catalog,plan])=>({name,...catalogUpdateAction(catalog,[plan])})))
+    .toEqual(cases.map(([name,,,kind,reason])=>({name,kind,reason})) as never);
+});
+
+test('current and ahead rows show a disabled status control and their own state instead of an old plan',()=>{
+  const label=(markup:string)=>markup.match(/<button[^>]*data-action="update"[^>]*>([^<]*)<\/button>/)?.[1]??null;
+  const stage=(markup:string)=>markup.match(/data-card-stage="([^"]*)"/)?.[1]??null;
+  const offer=label(row(entry({lastCheck:check('available')})));
+  const observed:unknown[]=[],expected:unknown[]=[];
+  for(const [status,latest] of [['current','1.0.0'],['ahead','0.9.0']] as const)for(const plans of [[],[job('ready',{checkedVersion:null})]]){
+    const markup=row(entry({lastCheck:check(status,latest)}),plans);
+    const tag=updateButton(markup);
+    observed.push({status,plans:plans.length,kind:attribute(tag,'data-update-kind'),reason:attribute(tag,'data-reason'),disabled:attribute(tag,'aria-disabled'),offersUpdate:label(markup)===offer,stage:stage(markup)});
+    expected.push({status,plans:plans.length,kind:'update',reason:status,disabled:'true',offersUpdate:false,stage:status});
+  }
+  expect(observed).toEqual(expected);
+});
+
+test('a ready plan, or a ready item outside a running batch, never shows the card as waiting on the user',()=>{
+  const available=entry({lastCheck:check('available')});
+  const item:CatalogBulk['items'][number]={catalogId:'codex',name:'Codex',beforeVersion:'1.0.0',latestVersion:'2.0.0',status:'ready',reason:null,jobId:'job-ready',jobRevision:1};
+  const stage=(catalogBulk?:CatalogBulk)=>renderToStaticMarkup(<CatalogDashboardRow entry={available} snapshot={snapshot(available,{catalogUpdates:[job('ready')],catalogBulk})} act={async()=>true} disabled={false} sessions={null} history={null} automation={null}/>).match(/data-card-stage="([^"]*)"/)?.[1]??null;
+  // Only a running batch queues a planned item; otherwise the card shows the check, with Update as the offer.
+  expect([stage(),stage({id:'batch',revision:1,stage:'ready',items:[item]}),stage({id:'batch',revision:2,stage:'updating',items:[item]})])
+    .toEqual(['available','available','ready']);
+});
+
+test('completed bulk checks follow the selected installation even when both copies have the same version',()=>{
+  const previous:CatalogBulk['items'][number]={catalogId:'codex',name:'Codex',beforeVersion:'1.0.0',latestVersion:'2.0.0',status:'available',reason:null,jobId:null,jobRevision:null};
+  const selected=entry({selectedInstallationId:'copy-b',installed:{path:'/copy-b/codex',version:'1.0.0',managed:false}});
+  const render=(catalog:CatalogEntry,item=previous)=>{
+    const catalogBulk:CatalogBulk={id:'finished',revision:2,stage:'completed',items:[item]};
+    return renderToStaticMarkup(<CatalogDashboardRow entry={catalog} snapshot={snapshot(catalog,{catalogBulk})} act={async()=>true} disabled={false} sessions={null} history={null} automation={null}/>);
+  };
+  for(const status of ['available','current','ahead','unknown','unsupported','failed'] as const){
+    const markup=render(selected,{...previous,status,reason:'old_selection_reason'});
+    expect(attribute(markup,'data-card-stage')).toBe('unchecked');
+    expect(markup).toContain('data-evidence="latest">—');
+    expect(markup).not.toContain('old_selection_reason');
+  }
+  for(const status of ['available','current','failed','unsupported'] as const){
+    const lastCheck={...check(status),failure:status==='failed'||status==='unsupported'?'new_selection_reason':null};
+    const markup=render({...selected,lastCheck});
+    expect(attribute(markup,'data-card-stage')).toBe(status);
+    if(lastCheck.failure)expect(markup).toContain(lastCheck.failure);
+  }
+  const planFailure={...previous,status:'failed' as const,reason:'target_in_use',planBinding:JSON.stringify(['copy-b','/copy-b/codex',null,'1.0.0'])};
+  const checked={...selected,lastCheck:check('available')};
+  const failedPlan=render(checked,planFailure);
+  expect(attribute(failedPlan,'data-card-stage')).toBe('available');
+  expect(failedPlan).toContain('data-plan-failure="target_in_use"');
+  expect(failedPlan).toContain('target_in_use</code>');
+  expect(render(selected,planFailure)).toContain('data-plan-failure="target_in_use"');
+  expect(render({...checked,selectedInstallationId:'copy-a'},planFailure)).not.toContain('target_in_use');
+  expect(render({...checked,installed:{...checked.installed!,identityPath:'/new/codex'}},planFailure)).not.toContain('target_in_use');
+  expect(render(checked,{...previous,status:'failed',reason:'target_in_use'})).not.toContain('target_in_use');
+  const historicalInstall=render(selected,{...previous,status:'failed',jobId:'old-install',reason:'update_target_changed'});
+  expect(attribute(historicalInstall,'data-card-stage')).toBe('failed');
+  expect(historicalInstall).toContain('update_target_changed');
+});
+
+test('update stays discoverable for blocked states but only an available check can start an update',()=>{
   for(const status of ['current','ahead','unknown','failed','checking'] as const){
     const tag=updateButton(row(entry({lastCheck:check(status)})));
     expect(attribute(tag,'aria-disabled')).toBe('true');

@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, readlinkSync, realpathSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import type { Stats } from 'node:fs';
 import { dirname, join, normalize } from 'node:path';
 import { z } from 'zod';
 import { AppError } from './types';
@@ -19,18 +20,27 @@ export function directoryState(path:string):string {
   if(!stat||!stat.isDirectory()||stat.isSymbolicLink()||realpathSync(path)!==path)changed();
   return hash(JSON.stringify([path,stat.dev,stat.ino,stat.mode,stat.uid]));
 }
-export function fileState(path:string,maxBytes=1_048_576):FileState {
+function withStableFile<T>(path:string,maxBytes:number,inspect:(fd:number,stat:Stats)=>T):T|null {
   const stat=lstatSync(path,{throwIfNoEntry:false});
-  if(!stat)return {fingerprint:null,bytes:null,mode:0o600};
+  if(!stat)return null;
   if(!stat.isFile()||stat.isSymbolicLink()||stat.nlink!==1||stat.size>maxBytes)changed();
   const fd=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
   try {
     const before=fstatSync(fd);
     if(stamp(stat)!==stamp(before))changed();
-    const bytes=readFileSync(fd),after=fstatSync(fd);
+    const result=inspect(fd,before),after=fstatSync(fd);
     if(stamp(before)!==stamp(after)||stamp(lstatSync(path))!==stamp(after))changed();
-    return {fingerprint:hash(Buffer.concat([Buffer.from(stamp(after)),bytes])),bytes,mode:after.mode&0o777};
+    return result;
   }finally{closeSync(fd);}
+}
+export function fileState(path:string,maxBytes=1_048_576):FileState {
+  return withStableFile(path,maxBytes,(fd,stat)=>{
+    const bytes=readFileSync(fd);
+    return {fingerprint:hash(Buffer.concat([Buffer.from(stamp(stat)),bytes])),bytes,mode:stat.mode&0o777};
+  })??{fingerprint:null,bytes:null,mode:0o600};
+}
+export function isReadableExecutable(path:string,maxBytes:number):boolean {
+  return withStableFile(path,maxBytes,(_fd,stat)=>(stat.mode&0o111)!==0)??false;
 }
 export function linkState(path:string):LinkState {
   const stat=lstatSync(path,{throwIfNoEntry:false});

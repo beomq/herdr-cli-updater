@@ -54,6 +54,21 @@ test('unsupported herdr agents remain observable without catalog or updater iden
   expect(sessions).toHaveLength(1);
   expect(sessions[0]).toMatchObject({family:'custom-cli',catalogId:null,installationId:null,runningVersion:null,herdrPane:{paneId:'w:p'}});
 });
+test('resolves pane, family and disk package per foreground PID for a shared unknown executable', () => {
+  const directory = join(fixtureRoot, 'unknown-agent');
+  mkdirSync(directory);
+  const command = join(directory, 'unrecognized-entry');
+  writeFileSync(command, '');
+  writeFileSync(join(directory, 'package.json'), JSON.stringify({ name: 'omo-ai', version: '1.0.0' }));
+  const pane = (pid: number, agent: string) => ({ paneId: `w:p${pid}`, workspaceId: 'w', terminalId: `t${pid}`,
+    agent, status: 'idle' as const, stateChangeSeq: 1, cwd: '/work', title: null, foregroundPids: [pid] });
+  const sessions = externalSessions([], [], [row(710, command), row(711, command), row(712, command)], [], {
+    herdrAgents: [pane(711, 'pi'), pane(712, 'omo')], cwdOutput: '', openFilesOutput: '',
+  });
+  expect(sessions.map(s => [s.pid, s.family, s.herdrPane?.paneId, s.diskPackage?.version])).toEqual([
+    [711, 'pi', 'w:p711', undefined], [712, 'omo', 'w:p712', '1.0.0'],
+  ]);
+});
 test('GJC and OpenCode entrypoints are observed without inventing restart evidence',()=>{
   const sessions=externalSessions([],[],[row(721,'gjc'),row(722,'opencode')],[],{cwdOutput:'',openFilesOutput:''});
   expect(sessions.map(session=>session.family)).toEqual(['gjc','opencode']);
@@ -134,6 +149,29 @@ test('links a unique same-family canonical engine and catalog through symlink la
   // Then
   expect(sessions[0]).toMatchObject({ family: 'omo', installationId: 'fixture', catalogId: 'omo',
     executable: launch, runningVersion: null, control: 'observation-only' });
+});
+
+test('rechecks missing paths, package manifests and replaced symlinks on each observation', () => {
+  const directory = join(fixtureRoot, 'changing-package');
+  mkdirSync(directory);
+  const launch = join(directory, 'pi');
+  const target = join(directory, 'entry');
+  const observe = () => externalSessions([], [], [row(501, launch)], [], { cwdOutput: '', openFilesOutput: '' })[0]?.family;
+
+  expect(observe()).toBe('pi');
+  writeFileSync(target, '');
+  symlinkSync(target, launch);
+  expect(observe()).toBe('pi');
+
+  const manifest = join(directory, 'package.json');
+  writeFileSync(manifest, JSON.stringify({ name: '@code-yeongyu/senpi', bin: { pi: 'entry' } }));
+  expect(observe()).toBe('senpi');
+  writeFileSync(manifest, JSON.stringify({ name: '@mariozechner/pi-coding-agent', bin: { pi: 'entry' } }));
+  expect(observe()).toBe('legacy-pi');
+
+  rmSync(launch);
+  symlinkSync(entry, launch);
+  expect(observe()).toBe('omo');
 });
 
 test('does not correlate unrelated families different copies or ambiguous engine candidates', () => {
@@ -254,6 +292,30 @@ test("associates an OmO engine by its loaded extension without claiming its vers
   expect(sessions[0]).toMatchObject({ family: "omo", installationId: "fixture", runningVersion: null });
 });
 
+test('keeps each OmO extension package and PID start time when processes share an engine', () => {
+  const plugin = (name: string, version: string) => {
+    const root = join(fixtureRoot, name, 'omo-ai');
+    mkdirSync(join(root, 'plugin'), { recursive: true });
+    writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'omo-ai', version }));
+    return join(root, 'plugin');
+  };
+  const first = plugin('first', '1.0.0');
+  const second = plugin('second', '2.0.0');
+  const engine = `bun ${bundledSenpi}`;
+  const processes = [
+    { ...row(901, `${engine} --extension ${first}`), startedAt: '2000-01-01T00:00:00Z' },
+    { ...row(902, `${engine} --extension ${first}`), startedAt: '2100-01-01T00:00:00Z' },
+    row(903, `${engine} --extension ${second}`), row(904, engine),
+  ];
+  const sessions = externalSessions([], [], processes, [], { cwdOutput: '', openFilesOutput: '' });
+  expect(sessions.map(s => [s.pid, s.family, s.diskPackage?.version, s.runningVersion, s.runningVersionEvidence])).toEqual([
+    [901, 'omo', '1.0.0', null, 'started-before-install'],
+    [902, 'omo', '1.0.0', '1.0.0', 'started-after-install'],
+    [903, 'omo', '2.0.0', null, 'unknown'],
+    [904, 'senpi', undefined, null, 'unknown'],
+  ]);
+});
+
 test("does not link standalone senpi to a neighboring OmO installation", () => {
   const sessions = externalSessions([installation], [], [row(101,
     `bun ${senpi}`)]);
@@ -372,6 +434,25 @@ test('links live OmO threads by owned sockets, never shared cwd, and ignores out
   const registered={...context,omoThreads:[{...thread,registration}]};
   expect(externalSessions([],[],[processRow],[],registered)[0]?.runningEngineVersion).toBe('2026.10.11');
   expect(externalSessions([],[],[{...processRow,startedAt:'2026-10-02T00:00:00.000Z'}],[],registered)[0]?.runningEngineVersion).toBeUndefined();
+});
+test('keeps live titles local to the owning PID and rechecks shared header paths every observation', () => {
+  const path = join(fixtureRoot, 'shared-header.jsonl');
+  const socket = '/tmp/observed-shared-header.sock';
+  const thread = { sessionId: 'first', sessionPath: path, socket, endpoint_kind: 'tui' as const, alive: true as const, name: 'Live title' };
+  const pane = { paneId: 'w1:p1', workspaceId: 'w1', terminalId: 't1', agent: 'omo', status: 'idle' as const,
+    stateChangeSeq: 1, cwd: fixtureRoot, title: null, foregroundPids: [101] };
+  const rows = [row(101, `omo --session "${path}"`), row(102, 'pi')];
+  const context = { cwdOutput: '', currentSessionId: 'first', currentSessionFile: path, omoThreads: [thread], herdrAgents: [pane],
+    openFilesOutput: `p101\nf3r\ntREG\nn${path}\nf4u\ntunix\nn${socket}\np102\nf3r\ntREG\nn${path}` };
+  const observe = () => externalSessions([], [], rows, [], context).map(s => s.conversation);
+  const header = (id: string) => ({ id, title: 'Saved title', path });
+
+  writeFileSync(path, JSON.stringify({ type: 'session', id: 'first', title: 'Saved title' }) + '\n');
+  expect(observe()).toEqual([{ ...header('first'), title: 'Live title' }, header('first')]);
+  writeFileSync(path, 'invalid header\n');
+  expect(observe()).toEqual([null, null]);
+  writeFileSync(path, JSON.stringify({ type: 'session', id: 'second', title: 'Saved title' }) + '\n');
+  expect(observe()).toEqual([header('second'), header('second')]);
 });
 test('uses an engine child socket for its wrapper without borrowing a visible sibling endpoint',()=>{
   // Given

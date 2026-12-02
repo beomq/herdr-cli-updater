@@ -37,10 +37,11 @@ export async function runProcess(executable:string,args:readonly string[],env:No
   const consume=(data:Buffer)=>{if(overflow)return;const text=data.toString('utf8').replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,'');if(output.length+text.length>maxOutput){overflow=true;terminate();return;}output+=text;for(const line of text.split(/\r?\n/).filter(Boolean))onOutput(line.slice(0,1000));};
   child.stdout.on('data',consume);child.stderr.on('data',consume);
   try {
-    await new Promise<void>((resolve,reject)=>{child.once('error',()=>reject(new AppError('unavailable','installer_start_failed')));child.once('close',code=>{
+    await new Promise<void>((resolve,reject)=>{child.once('error',()=>reject(new AppError('unavailable','installer_start_failed')));child.once('close',(code,signal)=>{
       if(terminationFailed)reject(new AppError('uncertain','process_termination_failed'));
       else if(timedOut)reject(new AppError('timeout','installer_timeout'));
       else if(overflow)reject(new AppError('unavailable','installer_output_limit'));
+      else if(signal)reject(new AppError('unavailable',`installer_signal_${signal}`));
       else if(code!==0)reject(new AppError('unavailable',`installer_exit_${code}`));else resolve();
     });});return output.trim();
   } finally {clearTimeout(timer);}

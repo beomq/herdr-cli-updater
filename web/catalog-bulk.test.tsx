@@ -18,20 +18,21 @@ test('initial available snapshot exposes counted update intent without executing
   const markup=renderToStaticMarkup(<CatalogBulkActions snapshot={snapshot} disabled={false} act={async()=>{calls++;return true;}}/>);
   expect(calls).toBe(0);
   expect(action(markup,'catalog-check-all')).not.toContain('disabled');
-  expect(action(markup,'catalog-update-all-plan')).toContain('data-update-count="1"');
+  expect(action(markup,'catalog-update-all')).toContain('data-update-count="1"');
+  expect(action(markup,'catalog-update-all')).not.toContain('disabled');
   expect(action(markup,'catalog-update-all-confirm')).toBeUndefined();
 });
 test('no update intent is shown for unchecked current failed or unsupported installations',()=>{
   for(const status of ['current','checking','failed','unknown','unsupported'] as const){
     const catalog=snapshot.catalog?.map(entry=>({...entry,lastCheck:{status,latestVersion:null,checkedAt:1,failure:null}}))??[];
-    expect(action(render({...snapshot,catalog}),'catalog-update-all-plan')).toBeUndefined();
+    expect(action(render({...snapshot,catalog}),'catalog-update-all')).toBeUndefined();
   }
-  expect(action(render({...snapshot,catalog:[]}),'catalog-update-all-plan')).toBeUndefined();
+  expect(action(render({...snapshot,catalog:[]}),'catalog-update-all')).toBeUndefined();
 });
 test('external disabled state blocks both commands',()=>{
   const markup=render(snapshot,true);
   expect(action(markup,'catalog-check-all')).toContain('disabled=""');
-  expect(action(markup,'catalog-update-all-plan')).toContain('disabled=""');
+  expect(action(markup,'catalog-update-all')).toContain('disabled=""');
 });
 test('empty installed catalog and disconnected service block checks',()=>{
   for(const model of [{...snapshot,catalog:[]},{...snapshot,service:'connecting' as const},{...snapshot,service:'unavailable' as const}])
@@ -43,15 +44,17 @@ test('active stages block requests while retaining batch identity without duplic
     expect(markup).toContain(`data-bulk-stage="${stage}"`);
     expect(markup).toContain('data-bulk-id="batch" data-bulk-revision="4"');
     expect(action(markup,'catalog-check-all')).toContain('disabled=""');
-    expect(action(markup,'catalog-update-all-plan')).toContain('disabled=""');
+    expect(action(markup,'catalog-update-all')).toContain('disabled=""');
     expect(markup).not.toContain('data-bulk-catalog-id');
   }
 });
-test('reloaded ready batch exposes review without opening or submitting it',()=>{
+test('a ready batch left by the review flow offers the one-click command for available updates instead of a review',()=>{
   let calls=0;
   const markup=renderToStaticMarkup(<CatalogBulkActions snapshot={{...snapshot,catalogBulk:batch}} disabled={false} act={async()=>{calls++;return true;}}/>);
   expect(calls).toBe(0);
-  expect(action(markup,'catalog-bulk-review')).toContain('aria-haspopup="dialog"');
+  expect(action(markup,'catalog-bulk-review')).toBeUndefined();
+  expect(action(markup,'catalog-update-all')).toContain('data-update-count="1"');
+  expect(action(markup,'catalog-update-all')).not.toContain('aria-haspopup');
   expect(action(markup,'catalog-update-all-confirm')).toBeUndefined();
   expect(markup).not.toContain('<dialog');
 });
@@ -66,5 +69,5 @@ test('every completed bulk outcome stays out of the toolbar result list',()=>{
 test('global guard blocks catalog actions when another family is updating',()=>{
   const guard:AppSnapshot={...snapshot,catalogUpdates:[{id:'outside-active',requestId:'request',catalogId:'codex',revision:1,stage:'updating',target:{kind:'owned',target:'/other',executable:'/other/codex',fingerprint:'fingerprint',preserve:[]},createdAt:0,updatedAt:0,beforeVersion:'1.0.0',installedVersion:null,failure:null}]};
   const markup=renderToStaticMarkup(<CatalogBulkActions snapshot={snapshot} guardSnapshot={guard} disabled={false} act={async()=>true}/>);
-  expect(action(markup,'catalog-update-all-plan')).toContain('disabled=""');
+  expect(action(markup,'catalog-update-all')).toContain('disabled=""');
 });

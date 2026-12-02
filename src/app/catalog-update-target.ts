@@ -142,7 +142,7 @@ async function execute(target:UpdateTarget,options:UpdateOptions,onProgress:(eve
           }).join(':'):options.path;
         // executeRecipe writes installer scratch files inside the owned target before spawning.
         guard();options.beforeMutation?.();
-        await executeRecipe(recipe,{...options,path,target:target.target,beforeUpdate:guard},onProgress);
+        await executeRecipe(recipe,{...options,path,target:target.target,beforeUpdate:()=>{guard();options.beforeMutation?.();}},onProgress);
         break;
       }
       case 'npm': {

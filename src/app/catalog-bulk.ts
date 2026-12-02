@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { catalogIds, isSupportedCli } from './catalog-types';
+import { catalogCheckBinding, catalogIds, isSupportedCli } from './catalog-types';
 import type { CatalogCheck, CatalogEntry, CatalogId } from './catalog-types';
-import { updateBinding } from './catalog-updates';
+import { catalogUpdateEvidence, updateBinding } from './catalog-updates';
 import type { createCatalogUpdates } from './catalog-updates';
 import type { AppStore } from './store';
 import { AppError } from './types';
@@ -13,6 +13,7 @@ export const catalogBulkSchema=z.object({
   items:z.array(z.object({catalogId:z.enum(catalogIds),name:z.string(),beforeVersion:z.string().nullable(),latestVersion:z.string().nullable(),
     status:z.enum(['checking','available','current','ahead','unknown','unsupported','failed','ready','updating','completed','skipped','uncertain']),
     reason:z.string().nullable(),jobId:z.string().nullable(),jobRevision:z.number().int().nonnegative().nullable(),
+    planBinding:z.string().optional(),
   }).strict()).max(catalogIds.length),
 }).strict();
 export type CatalogBulk=z.infer<typeof catalogBulkSchema>;
@@ -41,23 +42,77 @@ export function createCatalogBulk(options:Options){
     if(!current)throw new AppError('not_found','bulk_missing');
     save({...current,revision:current.revision+1,stage:value});
   }
+  async function lookup(id:CatalogId){
+    const check=await options.check(id);
+    if(check.status==='checking')throw new AppError('busy','check_in_progress');
+    return {status:check.status,latestVersion:check.latestVersion,reason:check.failure};
+  }
+  function failItem(id:CatalogId,error:unknown,planBinding?:string){
+    const reason=error instanceof AppError?error.detail:planBinding?'bulk_plan_failed':'bulk_check_failed';
+    changeItem(id,{status:'failed',reason,...(planBinding?{planBinding}:{})});
+  }
+  async function checkAll(entries:readonly CatalogEntry[]):Promise<void>{
+    const pending=entries.values();
+    let stopped=false;
+    async function worker(){
+      try{
+        while(!stopped){
+          const next=pending.next();
+          if(next.done)return;
+          const id=next.value.id;
+          let result;
+          try{result=await lookup(id);}
+          catch(error){
+            if(!stopped)failItem(id,error);
+            continue;
+          }
+          if(stopped)return;
+          try{changeItem(id,result);}
+          catch(error){
+            if(!(error instanceof Error))throw error;
+            failItem(id,error);
+          }
+        }
+      }catch(error){stopped=true;throw error;}
+    }
+    // Even a failed store write must drain started lookups before another batch can acquire the lock.
+    const workers=Array.from({length:Math.min(3,entries.length)},worker);
+    const outcomes=await Promise.allSettled(workers);
+    for(const outcome of outcomes)if(outcome.status==='rejected')throw outcome.reason;
+  }
+  function closeInterruptedCheck(id:string|undefined):void{
+    if(!id||current?.id!==id||current.stage!=='checking')return;
+    current={...current,revision:current.revision+1,stage:'completed',items:current.items.map(item=>
+      item.status==='checking'?{...item,status:'failed',reason:'bulk_check_failed'}:item)};
+    // Keep the live snapshot retryable even if storage is unavailable. Restart recovers the durable row.
+    try{options.store.putCatalogBulk(current);}catch{/* Preserve the original operation error. */}
+  }
   function plan(update:boolean):Promise<void>{
     if(running)throw new AppError('busy','bulk_in_progress');
     options.guard();running=true;
     return (async()=>{
+    let checkId:string|undefined,checkFailed=false;
     try{
       await options.settled();
       const entries=options.entries().filter(entry=>isSupportedCli(entry.id)&&entry.installed);
-      save({id:randomUUID(),revision:0,stage:update?'planning':'checking',items:entries.map(entry=>({
+      const id=randomUUID();
+      if(!update)checkId=id;
+      save({id,revision:0,stage:update?'planning':'checking',items:entries.map(entry=>({
         catalogId:entry.id,name:entry.name,beforeVersion:entry.installed?.version??null,latestVersion:null,
         status:'checking',reason:null,jobId:null,jobRevision:null,
       }))});
+      if(!update){
+        await checkAll(entries);
+        stage('completed');
+        return;
+      }
       for(const entry of entries){
+        let planBinding:string|undefined;
         try{
-          const check=await options.check(entry.id);
-          if(check.status==='checking')throw new AppError('busy','check_in_progress');
-          changeItem(entry.id,{status:check.status,latestVersion:check.latestVersion,reason:check.failure});
-          if(update&&check.status==='available'){
+          const check=await lookup(entry.id);
+          changeItem(entry.id,check);
+          if(check.status==='available'){
+            planBinding=catalogCheckBinding(entry);
             const job=await options.updates.plan(entry.id,`bulk:${current?.id}`);
             const selected=options.entries().find(row=>row.id===entry.id);
             if(!selected||job.beforeVersion!==entry.installed?.version||selected.selectedInstallationId!==entry.selectedInstallationId
@@ -66,11 +121,19 @@ export function createCatalogBulk(options:Options){
           }
         }catch(error){
           if(!(error instanceof Error))throw error;
-          changeItem(entry.id,{status:'failed',reason:error instanceof AppError?error.detail:'bulk_check_failed'});
+          failItem(entry.id,error,planBinding);
         }
       }
-      stage(update?'ready':'completed');
-    }finally{running=false;options.changed();}
+      stage('ready');
+    }catch(error){
+      if(!update){checkFailed=true;closeInterruptedCheck(checkId);}
+      throw error;
+    }finally{
+      running=false;
+      if(checkFailed){
+        try{options.changed();}catch{/* A failing listener must not replace the operation error. */}
+      }else options.changed();
+    }
     })();
   }
   // Updates apply to open sessions by default: idle panes restart into the same conversation
@@ -86,9 +149,12 @@ export function createCatalogBulk(options:Options){
       if(!isSupportedCli(item.catalogId))throw new AppError('unsupported','cli_not_supported');
       const job=options.store.catalogUpdates().find(job=>job.id===item.jobId);
       const entry=options.entries().find(entry=>entry.id===item.catalogId);
+      const evidence=catalogUpdateEvidence(entry);
       if(!job||job.stage!=='ready'||job.revision!==item.jobRevision||!entry
+        ||!evidence||evidence.beforeVersion!==job.beforeVersion||evidence.checkedVersion!==job.checkedVersion
+        ||item.latestVersion!==job.checkedVersion
         ||(entry.selectedInstallationId??null)!==(job.installationId??null)
-        ||entry.installed?.version!==item.beforeVersion||entry.installed.path!==job.target.executable)
+        ||entry.installed?.version!==item.beforeVersion)
         throw new AppError('conflict','stale_bulk_plan');
     }
     running=true;stage('updating');
@@ -102,7 +168,7 @@ export function createCatalogBulk(options:Options){
             const selected=options.entries().find(entry=>entry.id===item.catalogId);
             const planned=options.store.catalogUpdates().find(job=>job.id===jobId);
             return !!planned&&!!selected&&(selected.selectedInstallationId??null)===(planned.installationId??null)
-              &&selected.installed?.version===item.beforeVersion&&selected.installed.path===planned.target.executable;
+              &&selected.installed?.version===item.beforeVersion;
           };
           if(!permitted())throw new AppError('source_changed','installation_selection_changed');
           changeItem(item.catalogId,{status:'updating'});

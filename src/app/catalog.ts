@@ -49,7 +49,7 @@ export function createCatalog(options:Options,dependencies:{readonly execute?:ty
     return catalogDefinitions.map(definition=>{
       const instances=inventory.filter(row=>row.catalogId===definition.id).map(row=>{
         const probe=row.version===null?versions.read(definition.id,row.path):{version:row.version,status:'known' as const,checkedAt:discoveredAt};
-        return {...row,version:probe.version,versionStatus:probe.status,checkedAt:probe.checkedAt};
+        return {...row,version:probe.version,versionStatus:probe.status,checkedAt:probe.checkedAt,...('failure' in probe?{versionFailure:probe.failure}:{})};
       });
       const selection=options.store.catalogSelection(definition.id);
       const activePolicy=policies.find(row=>row.installationId===`catalog:${definition.id}`&&row.mode!=='off');
@@ -68,7 +68,7 @@ export function createCatalog(options:Options,dependencies:{readonly execute?:ty
         inventoryStatus:inventoryFailure?'failed':inventoryReady?'ready':'checking',installations:instances,selectedInstallationId:selected?.id??selection??null,
         updateSupport:selected?.manager==='brew'?{kind:'check-source',reason:null}:definition.recipe?updateSupport(definition.id):{kind:'unsupported',reason:'install_platform_unsupported'},
         sourceUrl:definition.sourceUrl,method:installMethods.find(row=>row.recommended)?.label??definition.method,availability:installMethods.length?'installable':'manual',reason:definition.reason??(installMethods.length?null:'official_setup_required'),
-        installed:selected?{path:selected.path,identityPath:selected.identityPath,...(selected.manager==='bun'?{source:'bun-global' as const}:{}),version:selected.version,versionStatus:selected.versionStatus,checkedAt:selected.checkedAt,managed:selected.manager==='owned',lastVerifiedVersion:receipt?.installedVersion??null}:null};
+        installed:selected?{path:selected.path,identityPath:selected.identityPath,...(selected.manager==='bun'?{source:'bun-global' as const}:{}),version:selected.version,versionStatus:selected.versionStatus,checkedAt:selected.checkedAt,...(selected.versionFailure?{versionFailure:selected.versionFailure}:{}),managed:selected.manager==='owned',lastVerifiedVersion:receipt?.installedVersion??null}:null};
     });
   }
   async function readyInventory():Promise<void>{
@@ -230,6 +230,10 @@ export function createCatalog(options:Options,dependencies:{readonly execute?:ty
     await running;
   }
   void scan();
-  return {entries,plan,confirm,recover,select,refresh:()=>{versions.refresh();void scan();},busy:()=>running!==null||planning,
+  return {entries,plan,confirm,recover,select,refresh:(catalogId?:CatalogId)=>{
+    // An explicit per-CLI check retries only failed observations; pending/known probes retain ownership.
+    if(catalogId){for(const row of inventory)if(row.catalogId===catalogId&&row.version===null)versions.read(catalogId,row.path,true);}
+    else {versions.refresh();void scan();}
+  },busy:()=>running!==null||planning,
     settled:async()=>{await running;await scanning;entries();await versions.settled();}};
 }

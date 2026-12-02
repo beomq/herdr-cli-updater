@@ -27,6 +27,7 @@ export type CatalogInstallation = {
   readonly version:string|null;
   readonly versionStatus?:'checking'|'known'|'unsupported'|'timeout'|'failed'|'unrecognized';
   readonly checkedAt?:number|null;
+  readonly versionFailure?:string;
   readonly removalSupport?:{readonly kind:'review'|'unsupported';readonly reason:string|null};
 };
 export type CatalogEntry = {
@@ -49,8 +50,11 @@ export type CatalogEntry = {
   readonly installed: { readonly path: string; readonly version: string | null; readonly managed: boolean;
     readonly identityPath?:string;readonly source?:'bun-global';
     readonly versionStatus?:'checking'|'known'|'unsupported'|'timeout'|'failed'|'unrecognized';
-    readonly checkedAt?:number|null; readonly lastVerifiedVersion?:string|null } | null;
+    readonly checkedAt?:number|null; readonly versionFailure?:string; readonly lastVerifiedVersion?:string|null } | null;
 };
+export function catalogCheckBinding(entry:CatalogEntry,version=entry.installed?.version):string {
+  return JSON.stringify([entry.selectedInstallationId,entry.installed?.path,entry.installed?.identityPath,version]);
+}
 export type InstallJob = {
   readonly official?:OfficialInstallPlan|undefined;
   readonly makeDefault?:boolean|undefined;

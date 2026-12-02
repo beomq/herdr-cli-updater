@@ -28,6 +28,8 @@ const envelope = z.object({
     z.object({kind:z.literal('default-plan'),catalogId:z.enum(catalogIds),installationId:id}).strict(),
     z.object({kind:z.literal('default-confirm'),jobId:id,revision:generation}).strict(),
     z.object({ kind:z.literal("catalog-update-plan"),catalogId:z.enum(catalogIds) }).strict(),
+    z.object({ kind:z.literal("catalog-update"),catalogId:z.enum(catalogIds),paneSessions:paneSessionPolicy.optional() }).strict(),
+    z.object({ kind:z.literal("catalog-update-all"),paneSessions:paneSessionPolicy.optional() }).strict(),
     z.object({ kind:z.literal("catalog-check"),catalogId:z.enum(catalogIds) }).strict(),
     z.object({kind:z.literal('catalog-check-all')}).strict(),
     z.object({kind:z.literal('catalog-update-all-plan')}).strict(),
