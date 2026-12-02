@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import { basename } from 'node:path';
 import { z } from 'zod';
 import { catalogIds, isSupportedCli } from './catalog-types';
@@ -11,6 +12,7 @@ import { parseCliVersion, runProcess } from './catalog-runner';
 import { brewVersionEvidence } from './catalog-brew';
 import type { AppStore } from './store';
 import { AppError } from './types';
+import { bunOmoEntry } from './omo-installation';
 
 export const catalogUpdateSchema=z.object({
   installationId:z.string().nullable().optional(),
@@ -30,6 +32,18 @@ export const catalogUpdateSchema=z.object({
     failure:z.string().nullable(),previousPid:z.number().int(),resumedPid:z.number().int().nullable()}).strict()).default([]),
 }).strict();
 export type CatalogUpdateJob=z.input<typeof catalogUpdateSchema>&{readonly paneSessions?:'keep'|'restart-idle'|'restart-all'|undefined;readonly paneResults?:readonly z.infer<typeof catalogUpdateSchema>['paneResults'][number][]|undefined};
+export function catalogUpdateEvidence(entry:CatalogEntry|undefined) {
+  const installed=entry?.installed,check=entry?.lastCheck;
+  // Match the controller's strict SemVer comparison; latest and receipts are not installed evidence.
+  const semver=/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
+  if(!entry||!installed?.version||!check?.latestVersion||check.status!=='available'||check.failure!==null
+    ||entry.inventoryStatus==='checking'||entry.inventoryStatus==='failed'
+    ||installed.versionStatus!==undefined&&installed.versionStatus!=='known'
+    ||!semver.test(installed.version)||!semver.test(check.latestVersion)
+    ||Bun.semver.order(check.latestVersion,installed.version)<=0)return null;
+  return {installationId:entry.selectedInstallationId??null,path:installed.path,identityPath:installed.identityPath??null,
+    beforeVersion:installed.version,checkedVersion:check.latestVersion};
+}
 export function updateBinding(target:UpdateTarget):string {
   if(target.kind==='official')return JSON.stringify([target.kind,target.target,target.executable,target.sourceUrl]);
   if(target.kind==='brew')return JSON.stringify([target.kind,target.target,target.executable,target.manager,target.packageName,target.packageKind]);
@@ -53,6 +67,17 @@ export function createCatalogUpdates(options:Options,dependencies:{
     options.store.putCatalogUpdate({...job,stage:'uncertain',revision:job.revision+1,failure:'service_restarted',updatedAt:Date.now()});
   const busy=()=>planning||running!==null;
   const get=(id:string)=>{const job=options.store.catalogUpdates().find(row=>row.id===id);if(!job)throw new AppError('not_found');return job;};
+  function selectedPathMatches(path:string,target:UpdateTarget):boolean {
+    if(path===target.executable)return true;
+    try{
+      const physical=(value:string)=>target.kind==='bun'
+        ?bunOmoEntry(value,options.home)??realpathSync(value):realpathSync(value);
+      return physical(path)===physical(target.executable);
+    }catch(error){
+      if(error instanceof Error&&'code' in error&&['ENOENT','ENOTDIR','ELOOP'].includes(String(error.code)))return false;
+      throw error;
+    }
+  }
   function available(id:CatalogId) {
     if(!isSupportedCli(id))throw new AppError('unsupported','cli_not_supported');
     if(busy())throw new AppError('busy','update_in_progress');
@@ -79,14 +104,26 @@ export function createCatalogUpdates(options:Options,dependencies:{
   async function plan(catalogId:CatalogId,requestId:string):Promise<CatalogUpdateJob> {
     available(catalogId);planning=true;
     try {
-      const target=await targetFor(catalogId);await options.guard(target);
-      const now=Date.now();
       const entry=options.entries().find(row=>row.id===catalogId);
+      if(entry?.inventoryStatus==='checking')throw new AppError('busy','inventory_in_progress');
+      if(entry?.inventoryStatus==='failed')throw new AppError('unavailable','inventory_unavailable');
+      if(!entry?.installed?.path)throw new AppError('not_found','installation_missing');
+      const evidence=catalogUpdateEvidence(entry);
+      if(!evidence)throw new AppError('conflict','stale_update_plan');
+      const unchanged=()=>{
+        if(JSON.stringify(catalogUpdateEvidence(options.entries().find(row=>row.id===catalogId)))!==JSON.stringify(evidence))
+          throw new AppError('conflict','stale_update_plan');
+      };
+      const target=await targetFor(catalogId);unchanged();
+      if(!selectedPathMatches(evidence.path,target))throw new AppError('source_changed','update_target_changed');
+      const identity=(dependencies.identity??updateIdentity)(target,options.home);
+      await options.guard(target);unchanged();
+      if(JSON.stringify((dependencies.identity??updateIdentity)(target,options.home))!==JSON.stringify(identity))
+        throw new AppError('source_changed','update_target_changed');
+      const now=Date.now();
       const job:CatalogUpdateJob={id:randomUUID(),requestId,catalogId,revision:0,stage:'ready',target,createdAt:now,updatedAt:now,
-        checkedVersion:entry?.lastCheck?.latestVersion??null,expectedVersion:null,
-        identity:(dependencies.identity??updateIdentity)(target,options.home),
-        installationId:options.entries().find(row=>row.id===catalogId)?.selectedInstallationId??null,
-        beforeVersion:options.entries().find(row=>row.id===catalogId)?.installed?.version??null,installedVersion:null,failure:null};
+        checkedVersion:evidence.checkedVersion,expectedVersion:null,identity,installationId:evidence.installationId,
+        beforeVersion:evidence.beforeVersion,installedVersion:null,failure:null};
       options.store.putCatalogUpdate(job);options.changed();return job;
     } finally {planning=false;}
   }
@@ -99,7 +136,19 @@ export function createCatalogUpdates(options:Options,dependencies:{
       if(JSON.stringify(updateTargetSchema.parse(target))!==JSON.stringify(job.target))throw new AppError('source_changed','update_target_changed');
       if(!job.identity||JSON.stringify((dependencies.identity??updateIdentity)(target,options.home))!==JSON.stringify(job.identity))
         throw new AppError('source_changed','update_target_changed');
+      const evidence=catalogUpdateEvidence(options.entries().find(row=>row.id===job.catalogId));
+      if(!evidence||evidence.beforeVersion!==job.beforeVersion||evidence.checkedVersion!==job.checkedVersion
+        ||evidence.installationId!==(job.installationId??null)||!selectedPathMatches(evidence.path,target))
+        throw new AppError('conflict','stale_update_plan');
+      const unchanged=()=>{
+        if(JSON.stringify(catalogUpdateEvidence(options.entries().find(row=>row.id===job.catalogId)))!==JSON.stringify(evidence))
+          throw new AppError('conflict','stale_update_plan');
+      };
+      unchanged();
       await options.guard(target);
+      unchanged();
+      if(JSON.stringify((dependencies.identity??updateIdentity)(target,options.home))!==JSON.stringify(job.identity))
+        throw new AppError('source_changed','update_target_changed');
       if(!permitted())throw new AppError('conflict','policy_changed');
       if(get(id).revision!==revision||get(id).stage!=='ready')throw new AppError('conflict','stale_update_plan');
       const change=(fields:Partial<CatalogUpdateJob>)=>{
@@ -107,10 +156,21 @@ export function createCatalogUpdates(options:Options,dependencies:{
         options.store.putCatalogUpdate({...before,...fields,revision:before.revision+1,updatedAt:Date.now()});options.changed();
       };
       change({stage:'updating',paneSessions,executorPid:process.pid});
+      let executionRevision=get(id).revision;
       running=(async()=>{
         try {
           const installedVersion=await (dependencies.execute??executeUpdate)(target,{...options,catalogId:job.catalogId,
-            beforeMutation:()=>change({execution:'started'})});
+            beforeMutation:()=>{
+              unchanged();
+              if(!permitted())throw new AppError('conflict','policy_changed');
+              if(get(id).stage!=='updating'||get(id).revision!==executionRevision)throw new AppError('conflict','stale_update_plan');
+              if(JSON.stringify((dependencies.identity??updateIdentity)(target,options.home))!==JSON.stringify(job.identity))
+                throw new AppError('source_changed','update_target_changed');
+              if(get(id).execution!=='started'){
+                change({execution:'started'});
+                executionRevision=get(id).revision;
+              }
+            }});
           const receipt=options.store.installJobs().find(row=>row.catalogId===job.catalogId&&row.stage==='completed'&&row.executablePath===target.executable)??null;
           const executionTarget=await (dependencies.discover??discoverUpdate)({...options,catalogId:job.catalogId,executable:target.executable,receipt});
           if(!executionTarget||updateBinding(executionTarget)!==updateBinding(target))throw new AppError('source_changed','update_target_changed');

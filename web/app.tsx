@@ -106,6 +106,7 @@ function AppContent() {
   const [uncertain,setUncertain] = useState(false);
   const [observed,setObserved] = useState(false);
   const [view,setView] = useState<View>(()=>{try{return parseView(localStorage.getItem('cli-view'));}catch{return 'updates';}});
+  const entryChecked=useRef(false);
   useEffect(()=>{try{localStorage.setItem('cli-view',view);}catch{/* Tab persistence is optional. */}},[view]);
   const accept = (next: AppSnapshot) => {const accepted=newerSnapshot(current.current,next);current.current=accepted;setSnapshot(accepted);setObserved(true);};
   useEffect(() => {
@@ -131,6 +132,14 @@ function AppContent() {
     finally{busy.current=false;setPending(false);}
   };
   const disabled=pending || uncertain || connection!=='live' || snapshot?.service!=='ready';
+  useEffect(()=>{
+    if(view!=='updates'){entryChecked.current=false;return;}
+    if(entryChecked.current||disabled||!snapshot?.catalog||workspaceBusy(snapshot))return;
+    // Claim this entry before sending: snapshots, reconnects and refused requests
+    // must not turn a read-only entry check into an automatic retry loop.
+    entryChecked.current=true;
+    void act({kind:'catalog-check-all'});
+  },[view,disabled,snapshot,act]);
   return <Surface snapshot={snapshot} view={view} onView={setView} act={act} disabled={disabled}>
     {connection==='loading'&&<Notice>{t("설치와 세션 상태를 읽는 중입니다.", "Reading installation and session state.")}</Notice>}
     {connection==='access'&&<Notice tone="warning"><div className="stack">

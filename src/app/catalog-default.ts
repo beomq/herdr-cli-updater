@@ -3,7 +3,7 @@ import { closeSync, constants, fsyncSync, lstatSync, mkdirSync, mkdtempSync, ope
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
-import { absolutePath, changed, directoryState, fileState, hash, linkState, profileBytes, publish, stamp } from './catalog-default-files';
+import { absolutePath, changed, directoryState, fileState, hash, isReadableExecutable, linkState, profileBytes, publish, stamp } from './catalog-default-files';
 import { catalogDefinitions } from './catalog-registry';
 import { findExecutable, parseCliVersion, runProcess } from './catalog-runner';
 import { catalogIds } from './catalog-types';
@@ -35,11 +35,12 @@ const sameFingerprints=(left:DefaultSwitchPlan['fingerprints'],right:DefaultSwit
   fingerprintKeys.every(key=>left[key]===right[key]);
 const receiptPath=(launcher:string)=>join(dirname(launcher),`.${basename(launcher)}.target`);
 function unsupported():never {throw new AppError('unsupported','default_shell_configuration_unsupported');}
+const maxTargetBytes=512_000_000;
 function targetFingerprint(executable:string,identityPath:string):string {
   const values=[executable,identityPath].map(path=>{
     const stat=lstatSync(path),physical=realpathSync(path);
     if(!stat.isFile()&&!stat.isSymbolicLink())changed();
-    const file=fileState(physical,512_000_000);
+    const file=fileState(physical,maxTargetBytes);
     if(file.bytes===null||(file.mode&0o111)===0&&path===executable)changed();
     return [path,realpathSync(dirname(path)),stamp(stat),stat.isSymbolicLink()?readlinkSync(path):null,physical,file.fingerprint];
   });
@@ -68,7 +69,8 @@ function independentTarget(directory:string,executable:string,identityPath:strin
     if(path===directory||path.startsWith(directory+'/'))throw new AppError('unsupported','default_requires_official_installation');
   }
 }
-function inspect(plan:Pick<DefaultSwitchPlan,'home'|'directory'|'profile'|'executable'|'identityPath'|'launcher'>) {
+type SwitchPaths=Pick<DefaultSwitchPlan,'home'|'directory'|'profile'|'executable'|'launcher'|'identityPath'>;
+function inspectConfiguration(plan:SwitchPaths) {
   const home=directoryState(plan.home),directory=directoryState(plan.directory);
   const dispatch=join(plan.directory,'dispatch'),bin=join(dispatch,'bin');
   const parents=[dispatch,bin].map(path=>lstatSync(path,{throwIfNoEntry:false})?directoryState(path):null);
@@ -87,9 +89,13 @@ function inspect(plan:Pick<DefaultSwitchPlan,'home'|'directory'|'profile'|'execu
   return {profile,link,receipt,fingerprints:{home,directory,
     launchers:hash(JSON.stringify([directoryState(dirname(plan.executable)),...parents,otherLinks])),profile:profile.fingerprint,
     launcher:hash(JSON.stringify([link.fingerprint,receipt.fingerprint])),
-    target:targetFingerprint(plan.executable,plan.identityPath),...startup}};
+    ...startup}};
 }
-function ownedLink(state:ReturnType<typeof inspect>):void {
+function inspect(plan:SwitchPaths) {
+  const state=inspectConfiguration(plan);
+  return {...state,fingerprints:{...state.fingerprints,target:targetFingerprint(plan.executable,plan.identityPath)}};
+}
+function ownedLink(state:ReturnType<typeof inspectConfiguration>):void {
   if(state.link.target===null?state.receipt.bytes!==null:state.receipt.bytes?.toString('utf8')!==state.link.target)
     throw new AppError('conflict','default_dispatch_link_modified');
 }
@@ -125,8 +131,10 @@ export function isDefaultSwitchConfigured(plan:DefaultSwitchPlan):boolean {
     const definition=catalogDefinitions.find(row=>row.id===plan.catalogId);
     if(!definition||plan.strategy!=='dispatch-links-v3'||plan.launcher!==join(plan.directory,'dispatch/bin',definition.executable)||plan.profile!==join(plan.home,'.zshrc'))return false;
     // An upgrade can replace the physical payload; the stable launcher is the persistent contract.
-    independentTarget(plan.directory,plan.executable,realpathSync(plan.executable),definition.executable);
-    const state=inspect({...plan,identityPath:realpathSync(plan.executable)});ownedLink(state);
+    const physical=realpathSync(plan.executable);
+    independentTarget(plan.directory,plan.executable,physical,definition.executable);
+    const state=inspectConfiguration(plan);ownedLink(state);
+    if(!isReadableExecutable(physical,maxTargetBytes)||realpathSync(plan.executable)!==physical)return false;
     if(state.link.target!==plan.executable||!state.profile.bytes?.equals(profileBytes(state.profile.bytes,plan.directory,plan.catalogId)))return false;
     return state.fingerprints.zshenv===plan.fingerprints.zshenv&&state.fingerprints.zprofile===plan.fingerprints.zprofile&&state.fingerprints.zlogin===plan.fingerprints.zlogin;
   }catch(error){if(error instanceof Error)return false;throw error;}

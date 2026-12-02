@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, spyOn } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createController } from "../../src/app/controller";
@@ -8,7 +8,8 @@ import type { createNativeRestarts } from "../../src/app/native-restarts";
 import type { AppCommand, AppSnapshot, UpdatePolicy } from "../../src/app/types";
 import { AppStore } from '../../src/app/store';
 import { AppError } from "../../src/app/types";
-import type { createCatalog } from '../../src/app/catalog';
+import { createCatalog } from '../../src/app/catalog';
+import * as catalogRunner from '../../src/app/catalog-runner';
 import type { CatalogEntry } from '../../src/app/catalog-types';
 import { createCatalogUpdates } from '../../src/app/catalog-updates';
 import type { latestCatalogVersion } from '../../src/app/catalog-latest';
@@ -229,6 +230,135 @@ test('enabling a catalog policy disables the competing legacy policy of that CLI
     expect(f.effects).toEqual({stops:0,restarts:0});
   }finally{await f.close();}
 });
+test.each([undefined,'keep','restart-idle'] as const)('one click checks, plans and installs without a confirmation round trip (%s)',async paneSessions=>{
+  const f=await catalogUpdateFixture(),held=f.holdExecution();
+  try{
+    // Given a newly opened catalog with no latest check or update plan.
+    expect(f.controller.snapshot().catalogUpdates).toHaveLength(0);
+    // When the user submits just one update command, installation starts.
+    await f.command({kind:'catalog-update',catalogId:'codex',paneSessions});await held.entered;
+    expect(f.controller.snapshot().catalogUpdates?.[0]).toMatchObject({stage:'updating',paneSessions:paneSessions??'restart-all'});
+    expect(f.executions()).toBe(1);
+    held.release();await f.controller.settled();
+    // Then the observed version and latest comparison immediately agree.
+    expect(f.controller.snapshot().catalogUpdates?.[0]?.stage).toBe('completed');
+    expect(f.controller.snapshot().catalog?.[0]).toMatchObject({installed:{version:'2.0.0'},lastCheck:{status:'current',latestVersion:'2.0.0'}});
+    expect(f.executions()).toBe(1);expect(f.controller.snapshot().policies).toHaveLength(0);
+  }finally{held.release();await f.close();}
+});
+test.each([
+  ['2.0.0','current'],['3.0.0','ahead'],[null,'unknown'],['unverified','unknown'],
+] as const)('one click never installs a %s installed version',async(installed,status)=>{
+  const f=await catalogUpdateFixture();try{
+    // Given equal, ahead or unverified installed evidence.
+    f.setInstalled(installed);
+    // When a direct update is requested without prior preparation.
+    await f.command({kind:'catalog-update',catalogId:'codex'});await f.controller.settled();
+    // Then comparison is explicit and no mutation or plan is created.
+    expect(f.controller.snapshot().catalog?.[0]?.lastCheck?.status).toBe(status);
+    expect(f.executions()).toBe(0);expect(f.controller.snapshot().catalogUpdates).toHaveLength(0);
+  }finally{await f.close();}
+});
+test('one click holds the mutation guard while checking latest',async()=>{
+  const f=await catalogUpdateFixture(),held=f.holdLatest();
+  try{
+    await f.command({kind:'catalog-update',catalogId:'codex'});await held.entered;
+    expect(f.controller.snapshot().catalog?.[0]?.lastCheck?.status).toBe('checking');
+    await expect(f.command({kind:'catalog-update',catalogId:'codex'})).rejects.toThrow('operation_in_progress');
+    await expect(f.command({kind:'prepare',installationId:'fixture'})).rejects.toThrow('operation_in_progress');
+    await expect(f.controller.close()).rejects.toThrow('operation_in_progress');
+    held.release();await f.controller.settled();expect(f.executions()).toBe(1);
+  }finally{held.release();await f.close();}
+});
+test('one click does not install again when latest advances during the installer',async()=>{
+  const f=await catalogUpdateFixture(),held=f.holdExecution();try{
+    // Given a single authorized update already executing.
+    await f.command({kind:'catalog-update',catalogId:'codex'});await held.entered;
+    // When a newer release appears before completion.
+    f.setLatest('3.0.0');held.release();await f.controller.settled();
+    // Then report the real installed/latest pair without starting another install.
+    expect(f.controller.snapshot().catalog?.[0]).toMatchObject({installed:{version:'2.0.0'},lastCheck:{status:'available',latestVersion:'3.0.0'}});
+    expect(f.executions()).toBe(1);expect(f.latestCalls()).toBe(2);
+  }finally{held.release();await f.close();}
+});
+test.each([false,true])('successful installer freshly probes the real catalog, with failed observation %s',async failed=>{
+  let installed='1.0.0',probes=0,executions=0;
+  const runner=spyOn(catalogRunner,'runProcess').mockImplementation(async()=>{
+    probes++;
+    if(failed&&executions)throw new AppError('unavailable','installed_probe_failed');
+    return installed;
+  });
+  const catalog:typeof createCatalog=options=>{
+    const file=join(options.directory,'opencode');writeFileSync(file,'fixture',{mode:0o700});
+    return createCatalog(options,{discover:async()=>[{id:'native',catalogId:'opencode',manager:'unknown',root:options.directory,
+      packageName:null,path:file,identityPath:file,isDefault:true,receiptId:null,version:null}]});
+  };
+  const updates:typeof createCatalogUpdates=options=>createCatalogUpdates(options,{
+    discover:async()=>({kind:'owned',target:options.directory,executable:join(options.directory,'opencode'),fingerprint:'0'.repeat(64),preserve:[]}),
+    execute:async()=>{executions++;installed='2.0.0';return installed;},
+  });
+  const f=await fixture(false,catalog,'OmO',0,updates,async()=> '2.0.0');
+  try{
+    // Given a real cached installed probe, followed by a successful installer.
+    await f.controller.settled();expect(probes).toBeGreaterThan(0);const before=probes;
+    await f.command({kind:'catalog-check',catalogId:'opencode'});await f.controller.settled();
+    const planned=await f.command({kind:'catalog-update-plan',catalogId:'opencode'});
+    const job=planned.catalogUpdates?.[0];if(!job)throw new Error('missing_update');
+    // When the legacy confirmation path completes, it must also invalidate the probe.
+    await f.command({kind:'catalog-update-confirm',jobId:job.id,revision:job.revision});await f.controller.settled();
+    const row=f.controller.snapshot().catalog?.find(entry=>entry.id==='opencode');
+    expect(f.controller.snapshot().catalogUpdates?.[0]).toMatchObject({stage:'completed',installedVersion:'2.0.0'});
+    expect(executions).toBe(1);expect(probes).toBeGreaterThan(before);
+    // Then failed observation remains unknown; a receipt/latest is never installed evidence.
+    expect(row).toMatchObject(failed
+      ?{installed:{version:null,versionStatus:'failed',versionFailure:'probe_failed'},lastCheck:{status:'unknown',latestVersion:'2.0.0'}}
+      :{installed:{version:'2.0.0',versionStatus:'known'},lastCheck:{status:'current',latestVersion:'2.0.0'}});
+  }finally{await f.close();runner.mockRestore();}
+});
+test('one click bulk updates sequentially and skips current and unknown evidence',async()=>{
+  const ids=['codex','opencode','pi','claude'] as const;
+  const versions=new Map<string,string|null>([['codex','1.0.0'],['opencode','1.0.0'],['pi','2.0.0'],['claude',null]]);
+  const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  const executions:string[]=[];
+  const catalog:typeof createCatalog=options=>{
+    for(const id of ids)writeFileSync(join(options.directory,id),'fixture',{mode:0o700});
+    return {entries:()=>ids.map(id=>({id,name:id,description:{ko:'',en:''},executable:id,sourceUrl:'https://example.test',
+      method:'script',availability:'installable',reason:null,installed:{path:join(options.directory,id),version:versions.get(id)??null,managed:true}})),
+      plan:async()=>{},confirm:async()=>{},recover:async()=>{},select:async()=>{},refresh:()=>{},busy:()=>false,settled:async()=>{}};
+  };
+  const updates:typeof createCatalogUpdates=options=>createCatalogUpdates(options,{
+    discover:async input=>({kind:'owned',target:options.directory,executable:input.executable,fingerprint:'0'.repeat(64),preserve:[]}),
+    execute:async target=>{
+      const id=ids.find(id=>target.executable===join(options.directory,id));if(!id)throw new Error('missing_cli');
+      executions.push(id);if(id==='codex'){entered.resolve();await release.promise;}
+      versions.set(id,'2.0.0');return '2.0.0';
+    },
+  });
+  const f=await fixture(false,catalog,'OmO',0,updates,async()=> '2.0.0');
+  try{
+    // When one bulk command is submitted, the second installer cannot overlap the first.
+    await f.command({kind:'catalog-update-all'});await entered.promise;
+    expect(executions).toEqual(['codex']);expect(f.controller.snapshot().catalogBulk?.stage).toBe('updating');
+    release.resolve();await f.controller.settled();
+    // Then both available installations complete and no other installer runs.
+    expect(executions).toEqual(['codex','opencode']);
+    expect(f.controller.snapshot().catalogBulk).toMatchObject({stage:'completed',items:[
+      {catalogId:'codex',status:'completed'},{catalogId:'opencode',status:'completed'},{catalogId:'pi',status:'current'},{catalogId:'claude',status:'unknown'},
+    ]});
+    for(const id of ['codex','opencode']){
+      expect(f.controller.snapshot().catalog?.find(row=>row.id===id)?.lastCheck?.status).toBe('current');
+      expect(f.controller.snapshot().catalogUpdates?.find(row=>row.catalogId===id)?.paneSessions).toBe('restart-all');
+    }
+  }finally{release.resolve();await f.close();}
+});
+test('one click bulk with no eligible updates completes without confirmation or installation',async()=>{
+  const f=await catalogUpdateFixture();try{
+    f.setInstalled('2.0.0');
+    await f.command({kind:'catalog-update-all'});await f.controller.settled();
+    expect(f.controller.snapshot().catalogBulk).toMatchObject({stage:'ready',items:[{status:'current',jobId:null}]});
+    expect(f.executions()).toBe(0);expect(f.controller.snapshot().failure).toBeNull();
+  }finally{await f.close();}
+});
 test('manual catalog checks report newer versions without enabling automation or changing installs',async()=>{
   const f=await catalogUpdateFixture();
   try{
@@ -270,6 +400,47 @@ test('catalog checks keep installed-ahead and lookup-failed states distinct',asy
     expect(f.executions()).toBe(0);
   }finally{await f.close();}
 });
+test.each(['latest', 'target'] as const)('whole catalog check recovers from an unexpected %s lookup failure', async boundary => {
+  let failing = true;
+  const catalog: typeof createCatalog = options => ({
+    entries: () => (['codex', 'omo'] as const).map(id => ({
+      id, name: id, executable: id, description: { ko: '', en: '' }, sourceUrl: 'https://example.test',
+      method: 'npm', availability: 'installable', reason: null,
+      installed: { path: join(options.directory, id), version: '1.0.0', managed: false },
+    })),
+    refresh: () => {}, settled: async () => {}, busy: () => false,
+    plan: async () => {}, confirm: async () => {}, recover: async () => {}, select: async () => {},
+  });
+  const updates: typeof createCatalogUpdates = options => createCatalogUpdates(options, {
+    discover: async ({ catalogId, executable }) => {
+      if (failing && catalogId === 'codex' && boundary === 'target') throw 'private target detail';
+      return { kind: 'owned', target: options.directory, executable, fingerprint: '0'.repeat(64), preserve: [] };
+    },
+  });
+  const f = await fixture(false, catalog, 'OmO', 0, updates, async id => {
+    if (failing && id === 'codex' && boundary === 'latest') throw new Error('private lookup detail');
+    return id === 'omo' ? '1.0.0' : '2.0.0';
+  });
+  try {
+    await f.command({ kind: 'catalog-check-all' });
+    await f.controller.settled();
+    const checked = f.controller.snapshot();
+    expect(checked.catalog?.find(row => row.id === 'codex')?.lastCheck)
+      .toMatchObject({ status: 'failed', failure: 'unavailable', latestVersion: null });
+    expect(checked.catalogBulk).toMatchObject({ stage: 'completed', items: [
+      { catalogId: 'codex', status: 'failed', reason: 'unavailable' },
+      { catalogId: 'omo', status: 'current', latestVersion: '1.0.0' },
+    ] });
+
+    failing = false;
+    await f.command({ kind: 'catalog-check', catalogId: 'codex' });
+    await f.controller.settled();
+    const retried = f.controller.snapshot();
+    expect(retried.catalog?.find(row => row.id === 'codex')?.lastCheck)
+      .toMatchObject({ status: 'available', failure: null, latestVersion: '2.0.0' });
+    expect(retried.catalogUpdates).toHaveLength(0);
+  } finally { await f.close(); }
+});
 test('catalog results cannot attach to a changed installation during a pending lookup',async()=>{
   const f=await catalogUpdateFixture(),hold=f.holdLatest();
   try{
@@ -279,6 +450,202 @@ test('catalog results cannot attach to a changed installation during a pending l
     expect(f.controller.snapshot().catalog?.[0]?.lastCheck).toBeUndefined();
     expect(f.executions()).toBe(0);
   }finally{hold.release();await f.close();}
+});
+async function bindingRaceFixture({ hideMissingEntry = false, probeInstallation = '' } = {}) {
+  let firstPresent = true, failOther = false, holdNext = false, executions = 0;
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<string>();
+  const catalog: typeof createCatalog = options => {
+    const rows = (['first', 'second', 'other'] as const).map(id => {
+      const path = join(options.directory, id);
+      writeFileSync(path, 'fixture', { mode: 0o700 });
+      return { id, catalogId: id === 'other' ? 'omo' as const : 'codex' as const, manager: 'npm' as const,
+        root: options.directory, packageName: id, path, identityPath: path, isDefault: id !== 'second',
+        receiptId: null, version: id === probeInstallation ? null : id === 'second' ? '3.0.0' : '1.0.0' };
+    });
+    const catalog = createCatalog(options, { discover: async () => rows.filter(row => firstPresent || row.id !== 'first') });
+    return { ...catalog, entries: () => catalog.entries().filter(row => firstPresent || !hideMissingEntry || row.id !== 'codex') };
+  };
+  const updates: typeof createCatalogUpdates = options => createCatalogUpdates(options, {
+    discover: async ({ executable }) => ({ kind: 'owned', target: options.directory, executable,
+      fingerprint: '0'.repeat(64), preserve: [] }),
+    execute: async () => { executions++; return '2.0.0'; },
+  });
+  const f = await fixture(false, catalog, 'OmO', 0, updates, async id => {
+    if (id === 'omo') {
+      if (failOther) throw new Error('private lookup detail');
+      return '1.0.0';
+    }
+    if (holdNext) { holdNext = false; entered.resolve(); return release.promise; }
+    return '2.0.0';
+  });
+  return { ...f, entered: entered.promise, release,
+    hold: () => { holdNext = true; }, showFirst: (value: boolean) => { firstPresent = value; },
+    failOther: (value: boolean) => { failOther = value; }, executions: () => executions };
+}
+
+test('a transient installed-version probe keeps the pending latest check on the same installation', async () => {
+  const probing = Promise.withResolvers<void>(), version = Promise.withResolvers<string>();
+  let holdProbe = false;
+  const runner = spyOn(catalogRunner, 'runProcess').mockImplementation(async () => {
+    if (!holdProbe) return '1.0.0';
+    probing.resolve();
+    return version.promise;
+  });
+  const f = await bindingRaceFixture({ probeInstallation: 'first' });
+  try {
+    f.hold();
+    await f.command({ kind: 'catalog-check', catalogId: 'codex' });
+    await f.entered;
+    holdProbe = true;
+    const refreshing = f.command({ kind: 'refresh' });
+    await probing.promise;
+    expect(f.controller.snapshot().catalog?.find(row => row.id === 'codex')?.installed)
+      .toMatchObject({ versionStatus: 'checking', version: null });
+    // The latest response settles in this turn; the installed version arrives in the next turn.
+    f.release.resolve('2.0.0');
+    setImmediate(() => version.resolve('1.0.0'));
+    await refreshing;
+    await f.controller.settled();
+    expect(f.controller.snapshot().catalog?.find(row => row.id === 'codex')).toMatchObject({
+      selectedInstallationId: 'first', installed: { version: '1.0.0' },
+      lastCheck: { status: 'available', latestVersion: '2.0.0', failure: null },
+    });
+    expect(f.executions()).toBe(0);
+  } finally {
+    f.release.resolve('2.0.0'); version.resolve('1.0.0');
+    runner.mockRestore();
+    await f.close();
+  }
+});
+
+test('a switch to an installation with a pending version probe invalidates the previous plan', async () => {
+  const version = Promise.withResolvers<string>();
+  let holdProbe = false;
+  const runner = spyOn(catalogRunner, 'runProcess').mockImplementation(async () => holdProbe ? version.promise : '3.0.0');
+  const f = await bindingRaceFixture({ probeInstallation: 'second' });
+  try {
+    await f.command({ kind: 'catalog-check', catalogId: 'codex' });
+    await f.controller.settled();
+    const plan = (await f.command({ kind: 'catalog-update-plan', catalogId: 'codex' })).catalogUpdates?.[0];
+    if (!plan) throw new Error('missing_plan');
+    f.hold();
+    await f.command({ kind: 'catalog-check-all' });
+    await f.entered;
+    holdProbe = true;
+    f.showFirst(false);
+    const second = f.observe(state => state.catalog?.some(row => row.selectedInstallationId === 'second'
+      && row.installed?.versionStatus === 'checking') === true);
+    const firstRefresh = f.command({ kind: 'refresh' });
+    await second;
+    f.showFirst(true);
+    const first = f.observe(state => state.catalog?.some(row => row.selectedInstallationId === 'first') === true);
+    const secondRefresh = f.command({ kind: 'refresh' });
+    await first;
+
+    const completed = f.observe(state => state.catalogBulk?.stage === 'completed');
+    f.release.resolve('2.0.0');
+    const done = await completed;
+    version.resolve('3.0.0');
+    await Promise.all([firstRefresh, secondRefresh]);
+    const [confirmation] = await Promise.allSettled([
+      f.command({ kind: 'catalog-update-confirm', jobId: plan.id, revision: plan.revision }),
+    ]);
+    await f.controller.settled();
+    expect({ check: done.catalog?.find(row => row.id === 'codex')?.lastCheck, confirmation: confirmation.status,
+      executions: f.executions() }).toEqual({ check: undefined, confirmation: 'rejected', executions: 0 });
+    expect(done.catalogBulk?.items.find(item => item.catalogId === 'codex'))
+      .toMatchObject({ status: 'failed', reason: 'installation_selection_changed' });
+    expect(confirmation.status === 'rejected' && confirmation.reason).toMatchObject({ detail: 'stale_update_plan' });
+  } finally {
+    f.release.resolve('2.0.0'); version.resolve('3.0.0');
+    runner.mockRestore();
+    await f.close();
+  }
+});
+
+test('catalog-select during a single check preserves the new result when the old lookup fails', async () => {
+  const f = await bindingRaceFixture();
+  try {
+    await f.command({ kind: 'catalog-check', catalogId: 'codex' });
+    await f.controller.settled();
+    const plan = (await f.command({ kind: 'catalog-update-plan', catalogId: 'codex' })).catalogUpdates?.[0];
+    if (!plan) throw new Error('missing_plan');
+    expect(plan).toMatchObject({ installationId: 'first', stage: 'ready' });
+    f.hold();
+    await f.command({ kind: 'catalog-check', catalogId: 'codex' });
+    await f.entered;
+    const selected = await f.command({ kind: 'catalog-select', catalogId: 'codex', installationId: 'second' });
+    expect(selected.catalog?.find(row => row.id === 'codex')?.selectedInstallationId).toBe('second');
+    expect(selected.catalogUpdates?.[0]).toMatchObject({ id: plan.id, stage: 'failed', failure: 'installation_selection_changed' });
+
+    const newCheck = f.observe(state => state.catalog?.find(row => row.id === 'codex')?.lastCheck?.status === 'ahead');
+    await f.command({ kind: 'catalog-check', catalogId: 'codex' });
+    await newCheck;
+    f.release.reject(new Error('private stale lookup'));
+    await f.controller.settled();
+    expect(f.controller.snapshot().catalog?.find(row => row.id === 'codex')).toMatchObject({
+      selectedInstallationId: 'second', installed: { version: '3.0.0' },
+      lastCheck: { status: 'ahead', latestVersion: '2.0.0', failure: null },
+    });
+    await expect(f.command({ kind: 'catalog-update-confirm', jobId: plan.id, revision: plan.revision }))
+      .rejects.toThrow('stale_update_plan');
+    expect(f.executions()).toBe(0);
+  } finally { f.release.resolve('2.0.0'); await f.close(); }
+});
+
+test.each([
+  ['switches', false], ['removes', false], ['switches', true], ['removes', true],
+] as const)('bulk check rejects selection and discards a late result when inventory %s the entry (restored before response: %s)', async (change, restoreEarly) => {
+  const f = await bindingRaceFixture({ hideMissingEntry: change === 'removes' });
+  try {
+    await f.command({ kind: 'catalog-check', catalogId: 'codex' });
+    await f.controller.settled();
+    const plan = (await f.command({ kind: 'catalog-update-plan', catalogId: 'codex' })).catalogUpdates?.[0];
+    if (!plan) throw new Error('missing_plan');
+    f.hold(); f.failOther(true);
+    await f.command({ kind: 'catalog-check-all' });
+    await f.entered;
+    await expect(f.command({ kind: 'catalog-select', catalogId: 'codex', installationId: 'second' }))
+      .rejects.toThrow('bulk_in_progress');
+    f.showFirst(false);
+    const switched = await f.command({ kind: 'refresh' });
+    expect(switched.catalog?.find(row => row.id === 'codex')?.selectedInstallationId)
+      .toBe(change === 'removes' ? undefined : 'second');
+    if (restoreEarly) {
+      f.showFirst(true);
+      const again = await f.command({ kind: 'refresh' });
+      expect(again.catalog?.find(row => row.id === 'codex')?.selectedInstallationId).toBe('first');
+    }
+    f.release.resolve('2.0.0');
+    await f.controller.settled();
+    const done = f.controller.snapshot();
+    // Rediscovery of the original path must not revive evidence discarded during the switch.
+    f.showFirst(true);
+    const restored = await f.command({ kind: 'refresh' });
+    const codex = restored.catalog?.find(row => row.id === 'codex');
+    expect(codex?.selectedInstallationId).toBe('first');
+    const [confirmation] = await Promise.allSettled([
+      f.command({ kind: 'catalog-update-confirm', jobId: plan.id, revision: plan.revision }),
+    ]);
+    await f.controller.settled();
+    expect({ evidence: codex?.lastCheck, confirmation: confirmation.status, executions: f.executions() })
+      .toEqual({ evidence: undefined, confirmation: 'rejected', executions: 0 });
+    expect(confirmation.status === 'rejected' && confirmation.reason).toMatchObject({ detail: 'stale_update_plan' });
+    expect(done.catalogBulk).toMatchObject({ stage: 'completed', items: [
+      { catalogId: 'codex', status: 'failed', reason: 'installation_selection_changed', latestVersion: null },
+      { catalogId: 'omo', status: 'failed', reason: 'unavailable', latestVersion: null },
+    ] });
+    expect(done.catalog?.find(row => row.id === 'codex')?.lastCheck).toBeUndefined();
+    f.failOther(false);
+    await f.command({ kind: 'catalog-check-all' });
+    await f.controller.settled();
+    expect(f.controller.snapshot().catalogBulk).toMatchObject({ stage: 'completed', items: [
+      { catalogId: 'codex', status: 'available', latestVersion: '2.0.0' },
+      { catalogId: 'omo', status: 'current', latestVersion: '1.0.0' },
+    ] });
+    expect(f.executions()).toBe(0);
+  } finally { f.release.resolve('2.0.0'); await f.close(); }
 });
 test('confirmation without a stored policy keeps pane sessions',async()=>{
   const f=await fixture();
@@ -341,13 +708,13 @@ test('one-toggle automation checks immediately and hourly without reinstalling t
     await f.command({kind:'automation',installationId:'catalog:codex',enabled:true});
     expect(f.controller.snapshot().policies[0]).toMatchObject({mode:'update',intervalMinutes:60,firstCheck:'now',nextCheckAt:1000});
     f.fire();await f.controller.settled();
-    expect(f.executions()).toBe(1);expect(f.latestCalls()).toBe(1);
+    expect(f.executions()).toBe(1);expect(f.latestCalls()).toBe(2);
     f.fire(3_600_000);await f.controller.settled();
-    expect(f.latestCalls()).toBe(2);expect(f.executions()).toBe(1);
+    expect(f.latestCalls()).toBe(3);expect(f.executions()).toBe(1);
     expect(f.controller.snapshot().catalogUpdates).toHaveLength(1);
     await f.command({kind:'automation',installationId:'catalog:codex',enabled:false});
     f.fire(3_600_000);await f.controller.settled();
-    expect(f.latestCalls()).toBe(2);
+    expect(f.latestCalls()).toBe(3);
   }finally{await f.close();}
 });
 for(const automatic of [false,true])test(`catalog ${automatic?'automatic':'confirmed'} update leaves the active session on its launched version`,async()=>{
@@ -362,6 +729,7 @@ for(const automatic of [false,true])test(`catalog ${automatic?'automatic':'confi
       await f.command({kind:'automation',installationId:'catalog:codex',enabled:true});
       f.fire();
     }else{
+      await f.command({kind:'catalog-check',catalogId:'codex'});await f.controller.settled();
       await f.command({kind:'catalog-update-plan',catalogId:'codex'});
       const job=f.controller.snapshot().catalogUpdates?.[0];if(!job)throw new Error('missing_update');
       await f.command({kind:'catalog-update-confirm',jobId:job.id,revision:job.revision});
@@ -383,6 +751,7 @@ test('session restart waits for installation updating to settle',async()=>{
     // Given a live session and an installation replacement held at its effect boundary.
     const session=(await f.command({kind:'launch',installationId:'fixture',cwd:f.root})).managed[0];
     if(!session)throw new Error('missing_session');
+    await f.command({kind:'catalog-check',catalogId:'codex'});await f.controller.settled();
     await f.command({kind:'catalog-update-plan',catalogId:'codex'});
     const job=f.controller.snapshot().catalogUpdates?.[0];if(!job)throw new Error('missing_update');
     await f.command({kind:'catalog-update-confirm',jobId:job.id,revision:job.revision});
@@ -402,6 +771,7 @@ test('catalog confirmation permits a consumer launched after the plan',async()=>
   const f=await catalogUpdateFixture(true);
   try{
     // Given an approved installation target with a newly active consumer.
+    await f.command({kind:'catalog-check',catalogId:'codex'});await f.controller.settled();
     await f.command({kind:'catalog-update-plan',catalogId:'codex'});
     const job=f.controller.snapshot().catalogUpdates?.[0];if(!job)throw new Error('missing_update');
     await f.command({kind:'launch',installationId:'fixture',cwd:f.root});
@@ -414,6 +784,7 @@ test('catalog update still refuses a concurrent engine operation',async()=>{
   const f=await catalogUpdateFixture();
   try{
     // Given an installation update plan and a later engine preparation.
+    await f.command({kind:'catalog-check',catalogId:'codex'});await f.controller.settled();
     await f.command({kind:'catalog-update-plan',catalogId:'codex'});
     const job=f.controller.snapshot().catalogUpdates?.[0];if(!job)throw new Error('missing_update');
     await f.command({kind:'prepare',installationId:'fixture'});await f.controller.settled();
@@ -435,6 +806,7 @@ test('catalog update permits an external consumer without terminating it',async(
     const reader=consumer.stdout.getReader();
     const first=await reader.read();expect(new TextDecoder().decode(first.value)).toBe('READY\n');reader.releaseLock();
     // When the installation is updated, no stop or restart is requested.
+    await f.command({kind:'catalog-check',catalogId:'codex'});await f.controller.settled();
     await f.command({kind:'catalog-update-plan',catalogId:'codex'});
     const job=f.controller.snapshot().catalogUpdates?.[0];if(!job)throw new Error('missing_update');
     await f.command({kind:'catalog-update-confirm',jobId:job.id,revision:job.revision});await f.controller.settled();
@@ -499,6 +871,7 @@ test('an off decision supersedes a pending catalog enable even when the stored o
 });
 test('a launch awaiting discovery cannot enter an active catalog update',async()=>{
   const f=await catalogUpdateFixture();
+  await f.command({kind:'catalog-check',catalogId:'codex'});await f.controller.settled();
   const lookup=f.pause('installations'),execution=f.holdExecution();
   try{
     const launching=f.command({kind:'launch',installationId:'fixture',cwd:f.root});
@@ -834,6 +1207,52 @@ test('an update check re-reads installed versions first so a change made outside
     // The comparison baseline is the re-read disk version, not the one from service start.
     expect(item).toMatchObject({beforeVersion:'0.9.0'});
   }finally{await f.close();rmSync(root,{recursive:true,force:true});}
+});
+
+test.each(['catalog-check','catalog-check-all'] as const)('%s recovers a failed installed probe before latest comparison without installing',async kind=>{
+  // Given the real catalog/probe cache and an unchanged executable that fails once.
+  const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  let probes=0,installs=0,latestCalls=0;
+  const runner=spyOn(catalogRunner,'runProcess').mockImplementation(async(_file,args)=>{
+    expect(args).toEqual(['--version']);
+    if(++probes===1)throw new AppError('unavailable','installer_exit_1');
+    entered.resolve();await release.promise;return '1.19.3';
+  });
+  const catalog:typeof createCatalog=options=>{
+    const file=join(options.directory,'opencode');writeFileSync(file,'fixture',{mode:0o700});
+    return createCatalog(options,{
+      discover:async()=>[{id:'native',catalogId:'opencode',manager:'unknown',root:options.directory,
+        packageName:null,path:file,identityPath:file,isDefault:true,receiptId:null,version:null}],
+      execute:async()=>{installs++;},executeOfficial:async()=>{installs++;return '1.19.3';},
+    });
+  };
+  const updates:typeof createCatalogUpdates=options=>createCatalogUpdates(options,{
+    discover:async()=>({kind:'owned',target:options.directory,executable:join(options.directory,'opencode'),fingerprint:'0'.repeat(64),preserve:[]}),
+    execute:async()=>{installs++;return '1.19.3';},
+  });
+  const f=await fixture(false,catalog,'OmO',0,updates,async()=>{latestCalls++;return '1.19.3';});
+  try{
+    await f.controller.settled();
+    const row=()=>f.controller.snapshot().catalog?.find(entry=>entry.id==='opencode');
+    expect(row()?.installed).toMatchObject({version:null,versionStatus:'failed',versionFailure:'installer_exit_1'});
+    expect(row()?.installed?.version).toBeNull();expect(probes).toBe(1);
+    // When explicitly checked, observe the retry before allowing it to finish.
+    await f.command(kind==='catalog-check'?{kind,catalogId:'opencode'}:{kind});
+    let settled=false;const completion=f.controller.settled().then(()=>{settled=true;});
+    // Pre-fix the single check completes without ever entering a second probe.
+    await Promise.race([entered.promise,completion]);
+    expect(probes).toBe(2);
+    expect(row()?.installed).toMatchObject({version:null,versionStatus:'checking'});
+    expect(latestCalls).toBe(0);expect(settled).toBe(false);
+    release.resolve();await completion;
+    // Then the comparison uses the recovered observation, not latest/history as installed evidence.
+    expect(row()?.installed).toMatchObject({version:'1.19.3',versionStatus:'known'});
+    expect(row()?.installed?.versionFailure).toBeUndefined();
+    expect(row()?.lastCheck).toMatchObject({status:'current',latestVersion:'1.19.3'});
+    expect(latestCalls).toBe(1);expect(probes).toBe(2);
+    expect(installs).toBe(0);expect(f.calls.updates).toBe(0);
+    expect(f.effects).toEqual({stops:0,restarts:0});
+  }finally{release.resolve();await f.close();runner.mockRestore();}
 });
 test('two observations inside one second keep the previous cpu reading instead of clearing it',async()=>{
   const f=await fixture();try{

@@ -9,6 +9,7 @@ import { bunOmoEntry } from '../../src/app/omo-installation';
 import { AppStore } from '../../src/app/store';
 import { createCatalogUpdates } from '../../src/app/catalog-updates';
 import { updateIdentity } from '../../src/app/catalog-update-proof';
+import { AppError } from '../../src/app/types';
 
 function fixture() {
   const home=realpathSync(mkdtempSync('/tmp/catalog-update-'));
@@ -191,6 +192,19 @@ for(const duringDownload of [false,true])test(`refuses changed source ${duringDo
     // When the previously proven payload is replaced.
     await expect(executeUpdate(target,options)).rejects.toMatchObject({detail:'removal_target_changed',mutationStarted:duringDownload});
     // Then the installer never crosses the write boundary.
+    expect(existsSync(marker)).toBe(false);
+  }finally{fetcher.mockRestore();f.close();}
+});
+
+test('rechecks approval after owned installer download before executing its script',async()=>{
+  const f=fixture(),options=owned(f),target=await discoverUpdate(options);if(!target)throw new Error('missing_target');
+  const marker=join(options.target,'executed');
+  let permitted=true;
+  const fetcher=officialScript(`touch "${marker}"`,()=>{permitted=false;});
+  try{
+    await expect(executeUpdate(target,{...options,beforeMutation:()=>{
+      if(!permitted)throw new AppError('conflict','policy_changed');
+    }})).rejects.toMatchObject({detail:'policy_changed',mutationStarted:true});
     expect(existsSync(marker)).toBe(false);
   }finally{fetcher.mockRestore();f.close();}
 });

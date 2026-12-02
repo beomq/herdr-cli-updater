@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import type { Installation, Job } from "../protocol";
 import { createEngine } from "./engine";
 import { createManagedSessions } from "./managed";
@@ -9,7 +10,7 @@ import { createCatalog } from "./catalog";
 import { createRemoval } from './catalog-removal';
 import { createCatalogUpdates, updateBinding } from './catalog-updates';
 import { createCatalogBulk } from './catalog-bulk';
-import { catalogIds, isSupportedCli } from './catalog-types';
+import { catalogCheckBinding, catalogIds, isSupportedCli } from './catalog-types';
 import { latestCatalogVersion } from './catalog-latest';
 import { createDefaultJobs } from './catalog-default-jobs';
 import { isDefaultSwitchConfigured, planDefaultSwitch, applyDefaultSwitch } from './catalog-default';
@@ -97,7 +98,7 @@ export async function createController(options: Options, dependencies: {
   const tasks = new Set<Promise<void>>();
   const preparations = new Map<string, AbortController>();
   const policyIntents = new Map<string, symbol>();
-  const catalogChecks = new Map<CatalogId,{readonly binding:string;readonly result:CatalogCheck}>();
+  const catalogChecks = new Map<CatalogId,{readonly binding:string;readonly installedVersion:string|null;readonly result:CatalogCheck}>();
   let commands = 0;
   let revision = 0, service: AppSnapshot["service"] = "connecting", failure: string | null = null;
   let installations: readonly Installation[] = [], external: AppSnapshot["external"] = [];
@@ -107,6 +108,7 @@ export async function createController(options: Options, dependencies: {
   let initialization:Promise<void>|null=null;
   let ticking = false;
   let switchingCatalog=false;
+  let updatingCatalog=false;
   let cancelTimer: (() => void) | undefined;
   let cancelObservation: (() => void) | undefined;
   let observedAt: number | null = null, observationFailure: string | null = null;
@@ -115,10 +117,18 @@ export async function createController(options: Options, dependencies: {
     onChange: () => { changed(); wakePolicies(); background(pump()); } });
   const engine = (dependencies.engine ?? createEngine)({ ...options, onChange: () => { background(refreshJobs()); } });
   const native = (dependencies.native ?? createNativeRestarts)(engine.directory);
-  const catalog = (dependencies.catalog ?? createCatalog)({ ...options, store, changed,
+  const catalog: ReturnType<typeof createCatalog> = (dependencies.catalog ?? createCatalog)({ ...options, store, changed: catalogChanged,
     adoptInstallation:(id,installation,makeDefault)=>switchCatalogTarget(id,installation,makeDefault,true) });
   const updates=(dependencies.updates??createCatalogUpdates)({...options,store,entries:catalogEntries,changed,
-    updated:job=>{background(restartCatalogPaneSessions(job.id));},
+    updated:job=>{
+      background((async()=>{
+        // installedChanged invalidates the inventory/probe cache in the executor's finally.
+        // Wait for it before comparing; installer receipts are not installed observations.
+        await updates.settled();await catalog.settled();
+        await checkCatalog(job.catalogId);
+      })());
+      background(restartCatalogPaneSessions(job.id));
+    },
     guard:()=>{
       if(nativeBusy())throw new AppError('busy','native_restart_in_progress');
       if(defaults.busy())throw new AppError('busy','default_switch_in_progress');
@@ -166,13 +176,26 @@ export async function createController(options: Options, dependencies: {
         ...(check?.binding===catalogCheckBinding(entry)?{lastCheck:check.result}:{})};
     });
   }
-  function catalogCheckBinding(entry:CatalogEntry):string {
-    return JSON.stringify([entry.selectedInstallationId,entry.installed?.path,entry.installed?.identityPath,entry.installed?.version]);
+  function probing(entry:CatalogEntry):boolean {
+    return entry.inventoryStatus==='checking'||entry.installed?.versionStatus==='checking';
+  }
+  function catalogChanged():void {
+    if(catalogChecks.size){
+      const entries=catalog.entries();
+      for(const [id,check] of catalogChecks){
+        const current=entries.find(entry=>entry.id===id);
+        // Probing makes only the version provisional. A new installation already owns its ID and paths.
+        const version=current&&probing(current)?check.installedVersion:current?.installed?.version;
+        if(!current||catalogCheckBinding(current,version)!==check.binding)catalogChecks.delete(id);
+      }
+    }
+    changed();
   }
   function latestResult(entry:CatalogEntry,latestVersion:string):CatalogCheck {
     const installed=entry.installed?.version;
     const semver=/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
-    const comparable=installed&&semver.test(installed)&&semver.test(latestVersion);
+    const comparable=installed&&(entry.installed?.versionStatus===undefined||entry.installed.versionStatus==='known')
+      &&semver.test(installed)&&semver.test(latestVersion);
     const order=comparable?Bun.semver.order(latestVersion,installed):null;
     return {status:order===null?'unknown':order>0?'available':order<0?'ahead':'current',latestVersion,checkedAt:clock.now(),failure:null};
   }
@@ -183,7 +206,7 @@ export async function createController(options: Options, dependencies: {
     if(!entry?.installed)throw new AppError('not_found','installation_missing');
     const binding=catalogCheckBinding(entry),previous=catalogChecks.get(catalogId);
     if(previous?.binding===binding&&previous.result.status==='checking')throw new AppError('busy','check_in_progress');
-    const pending={binding,result:{status:'checking',latestVersion:null,checkedAt:clock.now(),failure:null} as const};
+    const pending={binding,installedVersion:entry.installed.version,result:{status:'checking',latestVersion:null,checkedAt:clock.now(),failure:null} as const};
     catalogChecks.set(catalogId,pending);changed();
     let result:CatalogCheck;
     try {
@@ -192,12 +215,21 @@ export async function createController(options: Options, dependencies: {
       const latest=await (dependencies.latest??latestCatalogVersion)(catalogId,target);
       result=latestResult(entry,latest);
     } catch(error) {
-      if(!(error instanceof AppError))throw error;
-      result={status:error.code==='unsupported'?'unsupported':'failed',latestVersion:null,checkedAt:clock.now(),failure:error.detail};
+      result={status:error instanceof AppError&&error.code==='unsupported'?'unsupported':'failed',
+        latestVersion:null,checkedAt:clock.now(),failure:errorText(error)};
     }
-    if(catalogChecks.get(catalogId)===pending){catalogChecks.set(catalogId,{binding,result});changed();}
-    if(catalogCheckBinding(catalog.entries().find(row=>row.id===catalogId)??entry)!==binding)
+    let selected=catalog.entries().find(row=>row.id===catalogId);
+    if(selected&&probing(selected)){
+      try{await catalog.settled();}
+      catch(error){result={status:'failed',latestVersion:null,checkedAt:clock.now(),failure:errorText(error)};}
+      selected=catalog.entries().find(row=>row.id===catalogId);
+    }
+    if(catalogChecks.get(catalogId)!==pending)throw new AppError('source_changed','installation_selection_changed');
+    if(!selected||catalogCheckBinding(selected)!==binding){
+      catalogChecks.delete(catalogId);changed();
       throw new AppError('source_changed','installation_selection_changed');
+    }
+    catalogChecks.set(catalogId,{...pending,result});changed();
     return result;
   }
   const bulk=createCatalogBulk({store,entries:catalogEntries,settled:()=>catalog.settled(),check:checkCatalog,updates,changed,
@@ -237,7 +269,7 @@ export async function createController(options: Options, dependencies: {
     return family?store.policies().filter(row=>row.installationId!==id&&row.mode!=='off'&&policyFamily(row.installationId)===family):[];
   }
   function mutationGuard():void {
-    if(switchingCatalog||ticking||commands>1||bulk.busy()||catalog.busy()||updates.busy()||defaults.busy()||removal.busy()||nativeBusy()||store.operations().some(active))
+    if(updatingCatalog||switchingCatalog||ticking||commands>1||bulk.busy()||catalog.busy()||updates.busy()||defaults.busy()||removal.busy()||nativeBusy()||store.operations().some(active))
       throw new AppError('busy','operation_in_progress');
   }
   async function switchCatalogTarget(id:CatalogId,installation:CatalogInstallation,makeDefault=false,fromInstall=false):Promise<void> {
@@ -287,6 +319,7 @@ export async function createController(options: Options, dependencies: {
         }
         throw error;
       }
+      launchSelections.set(id,herdrGeneration);
       if(connectHerdr)herdrLaunches.set(id,installation.path);
       else herdrLaunches.delete(id);
       for(const job of store.catalogUpdates())if(job.catalogId===id&&job.stage==='ready')
@@ -322,47 +355,57 @@ export async function createController(options: Options, dependencies: {
   const paneRestarts = new Map<string, PaneRestartJob>();
   let currentConversation = options.currentConversation ?? null;
   const herdr = dependencies.herdr ?? (options.herdrSocket ? createHerdrPaneClient(options.herdrSocket) : null);
-  const herdrLaunches=new Map<CatalogId,string>();
+  let herdrLaunches=new Map<CatalogId,string>();
   let herdrAgents: readonly HerdrPaneAgent[] | null = null;
   let omoThreads: readonly OmoThread[] = [];
-  async function refreshHerdrAgents(): Promise<void> {
-    if (!herdr) return;
-    try { herdrAgents = await herdr.agents(); }
-    catch (error) {
-      if (!(error instanceof AppError)) throw error;
-      herdrAgents = null;
-    }
-    herdrLaunches.clear();
-    if(herdrAgents&&herdr.executable){
-      for(const entry of catalog.entries().filter(row=>isSupportedCli(row.id)&&row.installed)){
-        try{
-          const selected=await herdr.executable(entry.id);
-          if(selected&&selected===entry.installed?.path)herdrLaunches.set(entry.id,selected);
-        }catch(error){
-          if(!(error instanceof AppError))throw error;
-          // An old or unavailable server is not evidence of an applied selection.
+  const launchSelections=new Map<CatalogId,number>();
+  let herdrGeneration=0;
+  let latestHerdrRead:Promise<void>=Promise.resolve();
+  function refreshHerdrAgents():Promise<void>{
+    if(!herdr)return Promise.resolve();
+    const generation=++herdrGeneration,client=herdr;
+    latestHerdrRead=(async()=>{
+      let agents:readonly HerdrPaneAgent[]|null;
+      try{agents=await client.agents();}
+      catch(error){if(!(error instanceof AppError))throw error;agents=null;}
+      const launches=new Map<CatalogId,string>();
+      if(agents&&client.executable){
+        for(const entry of catalog.entries().filter(row=>isSupportedCli(row.id)&&row.installed)){
+          try{
+            const selected=await client.executable(entry.id);
+            if(selected&&selected===entry.installed?.path)launches.set(entry.id,selected);
+          }catch(error){if(!(error instanceof AppError))throw error;}
         }
       }
-    }
-    omoThreads = [];
-    const executable = catalog.entries().find(entry => entry.id === "omo")?.installed?.path;
-    if (executable && herdrAgents?.length) {
-      try { omoThreads = await (dependencies.omoThreads ?? readOmoThreads)(executable, join(options.home, ".omo", "agent")); }
-      catch (error) {
-        // A failed endpoint census grants no new session bindings. The process census
-        // remains useful, and the next regular refresh can recover a transient failure.
-        if (!(error instanceof Error)) throw error;
+      let threads:readonly OmoThread[]=[];
+      const executable=catalog.entries().find(entry=>entry.id==="omo")?.installed?.path;
+      if(executable&&agents?.length){
+        try{threads=await (dependencies.omoThreads??readOmoThreads)(executable,join(options.home,".omo","agent"));}
+        catch(error){if(!(error instanceof Error))throw error;}
       }
-    }
+      // Commit one complete set. A slower earlier request inherits the newest refresh.
+      if(generation!==herdrGeneration){await latestHerdrRead;return;}
+      if(closed||closing)return;
+      // A catalog-select command may have committed while the socket reads were pending.
+      for(const [id,selectedDuring] of launchSelections)if(selectedDuring===generation){
+        const selected=herdrLaunches.get(id);
+        if(selected===undefined)launches.delete(id);else launches.set(id,selected);
+      }
+      herdrAgents=agents;herdrLaunches=launches;omoThreads=threads;
+    })();
+    return latestHerdrRead;
   }
   let paneScreens: Map<string, string> = new Map();
-  async function refreshPaneScreens(): Promise<void> {
+  let screenRead=0;
+  async function refreshPaneScreens(): Promise<boolean> {
+    const generation=herdrGeneration,read=++screenRead;
     const next = new Map<string, string>();
     if (herdr && herdrAgents) for (const agent of herdrAgents) {
       try { next.set(agent.paneId, await herdr.read(agent.paneId)); }
       catch (error) { if (!(error instanceof AppError)) throw error; }
     }
-    paneScreens = next;
+    if(closed||closing||generation!==herdrGeneration||read!==screenRead)return false;
+    paneScreens=next;return true;
   }
   // Cumulative CPU seconds per pid from the previous observation; the delta over wall time is
   // the only honest "is it computing now" signal, since ps %cpu is a lifetime average.
@@ -425,13 +468,23 @@ export async function createController(options: Options, dependencies: {
     cancelObservation?.();
     cancelObservation = clock.schedule(clock.now() + 15_000, () => {
       if (closed || closing) return;
+      const agents=herdrAgents,threads=omoThreads,screens=paneScreens,launches=herdrLaunches;
+      const at=clock.now();
       observeProcesses(); scheduleObservation();
-      // Pane screens feed the screen-based restart hint, so they must follow the pane list on
-      // every observation; a pane opened after startup otherwise never gets a screen reading.
-      background(refreshHerdrAgents().then(async () => {
-        if (closed || closing || !herdrAgents?.length) return;
-        await refreshPaneScreens();
-        if (!closed && !closing) observeProcesses();
+      const retry=observationFailure!==null;
+      const refresh=refreshHerdrAgents(),generation=herdrGeneration;
+      background(refresh.then(async()=>{
+        if(closed||closing||generation!==herdrGeneration)return;
+        if(!agents?.length&&!herdrAgents?.length){
+          if(!isDeepStrictEqual(launches,herdrLaunches))changed();
+          return;
+        }
+        if(!await refreshPaneScreens()||closed||closing||generation!==herdrGeneration)return;
+        // The first census is already fresh. Re-read when pane evidence changed, the census
+        // failed, or enough time has passed for a new CPU sample during the socket reads.
+        if(retry||clock.now()-at>=1000||!isDeepStrictEqual(agents,herdrAgents)
+          ||!isDeepStrictEqual(threads,omoThreads)||!isDeepStrictEqual(screens,paneScreens))observeProcesses();
+        else if(!isDeepStrictEqual(launches,herdrLaunches))changed();
       }));
     });
   }
@@ -860,7 +913,7 @@ export async function createController(options: Options, dependencies: {
   }
   async function tick(): Promise<void> {
     if (ticking || closed || closing) return;
-    if(bulk.busy()||catalog.busy()||switchingCatalog){cancelTimer=clock.schedule(clock.now()+1000,()=>{background(tick());});return;}
+    if(updatingCatalog||bulk.busy()||catalog.busy()||switchingCatalog){cancelTimer=clock.schedule(clock.now()+1000,()=>{background(tick());});return;}
     ticking = true;
     try {
       if(store.policies().some(policy=>isSupportedCli(policyFamily(policy.installationId))&&policy.mode!=='off'&&policy.installationId.startsWith('catalog:')&&(policy.nextCheckAt??Infinity)<=clock.now())){
@@ -899,7 +952,7 @@ export async function createController(options: Options, dependencies: {
               throw new AppError('source_changed','installation_selection_changed');
             const installed=checkedEntry?.installed?.version??null;
             const checkResult=latestResult(checkedEntry,latest);
-            catalogChecks.set(catalogId,{binding:catalogCheckBinding(checkedEntry),result:checkResult});changed();
+            catalogChecks.set(catalogId,{binding:catalogCheckBinding(checkedEntry),installedVersion:installed,result:checkResult});changed();
             // An installed version that differs from the last check means something outside this app
             // installed it. Record it like an update so the pane-session policy runs as it would after ours.
             const previous=policy.lastInstalledVersion??store.catalogUpdates()
@@ -952,6 +1005,8 @@ export async function createController(options: Options, dependencies: {
         paneSessions:store.automationSettings().paneSessions}
       :request.command;
     try {
+      if(updatingCatalog&&!['refresh','send','respond'].includes(action.kind)
+        &&!(action.kind==='policy'&&action.mode==='off'))throw new AppError('busy','operation_in_progress');
       if(switchingCatalog&&!['refresh','send','respond'].includes(action.kind))throw new AppError('busy','operation_in_progress');
       if(catalog.busy()&&!['refresh','send','respond'].includes(action.kind)&&!(action.kind==='policy'&&action.mode==='off'))throw new AppError('busy','install_in_progress');
       if(bulk.busy()&&!['refresh','send','respond'].includes(action.kind)
@@ -999,9 +1054,31 @@ export async function createController(options: Options, dependencies: {
         }
         case 'default-plan':await defaults.plan(action.catalogId,action.installationId,request.requestId);break;
         case 'default-confirm':await defaults.confirm(action.jobId,action.revision);break;
+        case 'catalog-update':case 'catalog-update-all':{
+          if(action.kind==='catalog-update'&&!isSupportedCli(action.catalogId))throw new AppError('unsupported','cli_not_supported');
+          mutationGuard();updatingCatalog=true;
+          background((async()=>{
+            try{
+              // A direct user request authorizes this one update, not a retry loop.
+              catalog.refresh();await catalog.settled();
+              if(action.kind==='catalog-update'){
+                const check=await checkCatalog(action.catalogId);
+                if(check.status!=='available')return;
+                const job=await updates.plan(action.catalogId,request.requestId);
+                await updates.confirm(job.id,job.revision,()=>true,action.paneSessions??'restart-all');
+                await updates.settled();
+              }else{
+                await bulk.plan(true);
+                const batch=bulk.snapshot();
+                if(batch?.items.some(item=>item.status==='ready'))
+                  await bulk.confirm(batch.id,batch.revision,action.paneSessions??'restart-all');
+              }
+            }finally{updatingCatalog=false;changed();}
+          })());break;
+        }
         case 'catalog-update-plan':await updates.plan(action.catalogId,request.requestId);break;
         case 'catalog-update-recover':await updates.recover(action.jobId,action.revision,action.action);break;
-        case 'catalog-check':if(!isSupportedCli(action.catalogId))throw new AppError('unsupported','cli_not_supported');background(checkCatalog(action.catalogId).then(()=>{}));break;
+        case 'catalog-check':if(!isSupportedCli(action.catalogId))throw new AppError('unsupported','cli_not_supported');catalog.refresh(action.catalogId);background(checkCatalog(action.catalogId).then(()=>{}));break;
         // Re-read installed versions first: an update made outside this app (or a downgrade)
         // must not be compared against the inventory from service start.
         case 'catalog-check-all':background((async()=>{catalog.refresh();await catalog.settled();await bulk.plan(false);})());break;
@@ -1169,7 +1246,7 @@ export async function createController(options: Options, dependencies: {
     },
     subscribe(listener: () => void): () => void { listeners.add(listener); return () => listeners.delete(listener); },
     async close(): Promise<void> {
-      if (closing || commands || bulk.busy() || catalog.busy() || removal.busy() || updates.busy() || defaults.busy() || store.operations().some(row => ["preparing", "waiting", "stopping", "updating", "verifying", "restarting"].includes(row.stage)))
+      if (closing || commands || updatingCatalog || bulk.busy() || catalog.busy() || removal.busy() || updates.busy() || defaults.busy() || store.operations().some(row => ["preparing", "waiting", "stopping", "updating", "verifying", "restarting"].includes(row.stage)))
         throw new AppError("busy", "operation_in_progress");
       closing = true; cancelTimer?.(); cancelObservation?.();
       try {

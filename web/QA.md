@@ -1,5 +1,29 @@
 # Web frontend integration handoff
 
+## One-click catalog updates (2026-10-21)
+
+This supersedes older catalog update confirmation instructions below.
+Single Update sends `catalog-update`; Update all sends `catalog-update-all`.
+Neither opens an update confirmation dialog or asks for a second approval.
+The server refreshes, checks, plans and confirms internally while preserving
+version, selection, identity and concurrency guards. Recovery, installation,
+removal and explicit session-restart confirmations are separate flows.
+
+Verify one click produces one command, repeated clicks while pending produce
+none, and reload never replays a mutation. Current/ahead or unknown installed
+versions must not authorize an update, including when old ready jobs exist.
+Check latest must retry a failed installed-version observation without installing.
+After success, wait for a fresh installed observation and latest comparison:
+equal becomes current, a newer release appearing meanwhile stays available,
+and failed observation stays unknown rather than using a historical receipt.
+
+Manual session behavior remains restart-all; the one-click change does not
+enable automation or add unsupported session restart capabilities.
+Use the recording HTTP fixture in `app-review.fixture.ts` for browser checks;
+do not downgrade or update real installations just to manufacture a screenshot.
+The navigation rail itself is an open `dialog` on desktop: update-confirmation
+assertions should target `.app-dialog[open]`, not every `dialog[open]`.
+
 ## Update-first documentation and bounded recovery receipt (2026-10-15)
 
 Current navigation is Updates / Terminal sessions / History, with Add CLI opened

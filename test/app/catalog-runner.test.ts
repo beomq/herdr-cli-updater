@@ -3,6 +3,22 @@ import { mkdtempSync, realpathSync, rmSync, copyFileSync, readFileSync, existsSy
 import { join } from 'node:path';
 import { executeRecipe, runProcess, verifyExecutable } from '../../src/app/catalog-runner';
 
+test.each([
+  ['exit 7','installer_exit_7'],
+  ['kill -TERM $$','installer_signal_SIGTERM'],
+] as const)('runner retains bounded process failure: %s',async(script,detail)=>{
+  await expect(runProcess('/bin/sh',['-c',script],{PATH:'/usr/bin:/bin'},'/tmp',3000))
+    .rejects.toMatchObject({code:'unavailable',detail});
+});
+
+test('runner distinguishes spawn failure and output overflow without returning output',async()=>{
+  await expect(runProcess('/missing-version-fixture',[],{},'/tmp',3000))
+    .rejects.toMatchObject({code:'unavailable',detail:'installer_start_failed'});
+  // Keep the process alive until the output-limit handler terminates its group.
+  await expect(runProcess('/bin/sh',['-c','printf secret-output; while :; do :; done'],{},'/tmp',3000,()=>{},1))
+    .rejects.toMatchObject({code:'unavailable',detail:'installer_output_limit'});
+});
+
 test('runner preserves argv boundaries rather than executing shell input',async()=>{
   const text=await runProcess('/usr/bin/printf',['%s','$(touch /tmp/not-executed); literal'],{PATH:'/usr/bin:/bin'},'/tmp',3000);
   expect(text).toBe('$(touch /tmp/not-executed); literal');

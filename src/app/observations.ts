@@ -214,7 +214,7 @@ export function executablePosition(command: string): string | null {
   const script = tokens[index];
   return script && !script.startsWith("-") ? unquote(script) : null;
 }
-function cliFamily(executable: string): ExternalSession["family"] | null {
+function cliFamily(executable: string): NonNullable<ExternalSession["family"]> | null {
   if (executable.startsWith('/')) {
     for (let directory=dirname(executable),depth=0;depth<8;depth++,directory=dirname(directory)) {
       try {
@@ -299,11 +299,11 @@ function usesInstallation(command: string, installation: Pick<Installation, "exe
     || new RegExp(`(?:^|\\s)${`${prefix}/bin/omo`.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:\\s|$)`).test(command);
 }
 const diskManifest = z.object({ name: z.string(), version: z.string().min(1).max(128) });
-function diskPackage(executable: string, family: ExternalSession['family'], extension: string | null): Exclude<ExternalSession['diskPackage'], undefined> {
+function diskPackage(executable: string, canonical: string | null, family: string, extension: string | null): Exclude<ExternalSession['diskPackage'], undefined> {
   const expected = catalogDefinitions.find(row=>row.id===family);
   if (!family || !executable.startsWith('/')) return null;
   try {
-    let directory = extension ? dirname(extension) : dirname(realpathSync(executable));
+    let directory = extension ? dirname(extension) : dirname(canonical ?? realpathSync(executable));
     for (let depth=0;depth<8;depth++) {
       try {
         const result=diskManifest.safeParse(JSON.parse(readFileSync(join(directory,'package.json'),'utf8')));
@@ -342,13 +342,24 @@ function canonicalExecutable(path: string): string | null {
     throw error;
   }
 }
+function cachePathLookup<T>(lookup: (path: string) => T | null) {
+  const results = new Map<string, T | null>();
+  return (path: string): T | null => {
+    const cached = results.get(path);
+    if (cached !== undefined) return cached;
+    const result = lookup(path);
+    results.set(path, result);
+    return result;
+  };
+}
 /** Current disk-path correlation only: replacement cannot prove a live process's
  * loaded executable or version. Never an engine installation or control grant. */
-export function externalCatalogId(executable: string, family: ExternalSession['family'], catalog: readonly CatalogEntry[]): CatalogId | null {
-  const canonical = canonicalExecutable(executable);
+export function externalCatalogId(executable: string, family: ExternalSession['family'], catalog: readonly CatalogEntry[],
+  resolveExecutable = canonicalExecutable): CatalogId | null {
+  const canonical = resolveExecutable(executable);
   if (!canonical) return null;
   const matches = catalog.filter(entry => entry.id === family && entry.installed
-    && canonicalExecutable(entry.installed.path) === canonical);
+    && resolveExecutable(entry.installed.path) === canonical);
   return matches.length === 1 ? matches[0]?.id ?? null : null;
 }
 export function externalSessions(installations: readonly Installation[], managedPids: readonly number[],
@@ -359,26 +370,28 @@ export function externalSessions(installations: readonly Installation[], managed
     changed = false;
     for (const row of rows) if (owned.has(row.parent) && !owned.has(row.pid)) { owned.add(row.pid); changed = true; }
   }
+  const resolveExecutable = cachePathLookup(canonicalExecutable);
+  const identifyFamily = cachePathLookup(cliFamily);
   const candidates = rows.flatMap(row => {
     if (row.uid !== process.getuid?.() || owned.has(row.pid) || row.stat?.startsWith("Z")) return [];
     const executable = executablePosition(row.command);
     if (!executable) return [];
-    const canonical = canonicalExecutable(executable);
-    const detectedFamily = (canonical ? cliFamily(canonical) : null) ?? cliFamily(executable)
+    const canonical = resolveExecutable(executable);
+    const detectedFamily = (canonical ? identifyFamily(canonical) : null) ?? identifyFamily(executable)
       ?? (!['sh','bash','zsh','fish','dash'].includes(basename(executable))?context.herdrAgents?.find(agent=>agent.foregroundPids.includes(row.pid))?.agent:null);
     if (!detectedFamily) return [];
     const extension = omoExtension(row.command, executable, canonical);
     const effectiveFamily = extension ? "omo" : detectedFamily;
     const extensionEntry = extension && canonical
-      ? canonicalExecutable(`${extension.slice(0, -"/plugin".length)}/bin/omo.js`) : null;
+      ? resolveExecutable(`${extension.slice(0, -"/plugin".length)}/bin/omo.js`) : null;
     const matches = installations.filter(value => {
       if (value.family !== effectiveFamily || canonical === null) return false;
-      const entry = canonicalExecutable(value.executableRealpath);
+      const entry = resolveExecutable(value.executableRealpath);
       return entry !== null && (entry === canonical || (extensionEntry !== null && entry === extensionEntry));
     });
     const installation = matches.length === 1 ? matches[0] : undefined;
     const family = effectiveFamily;
-    return [{ row, executable, family, installation, extension }];
+    return [{ row, executable, canonical, family, installation, extension }];
   });
   const byPid = new Map(rows.map(row => [row.pid, row]));
   function origin(row:Process):NonNullable<ExternalSession['origin']> {
@@ -440,19 +453,26 @@ export function externalSessions(installations: readonly Installation[], managed
   const retainedValid = retained && retainedRow?.startedAt === retained.startedAt
     && retainedRow.uid === process.getuid?.() && !retainedRow.stat?.startsWith('Z');
   if (retainedValid) currentPid = retained.pid;
-  const currentConversation = retainedValid ? readConversationHeader(retained.path)
-    : currentId && currentFile ? readConversationHeader(currentFile) : null;
+  const headerForPath = cachePathLookup(readConversationHeader);
+  const currentConversation = retainedValid ? headerForPath(retained.path)
+    : currentId && currentFile ? headerForPath(currentFile) : null;
   const verifiedId = retainedValid ? retained.id : currentId;
-  return visible.map(({ row, executable, family, installation, extension }) => {
+  const diskPackages = new Map<string, ReturnType<typeof diskPackage>>();
+  return visible.map(({ row, executable, canonical, family, installation, extension }) => {
     const cwd = cwdPaths.get(row.pid)?.cwd ?? null;
     const paths = [...sessionArgument(row.command, executable, cwd), ...(descriptors.get(row.pid)?.conversations ?? [])];
     const conversations = new Map(paths.flatMap(path => {
-      const conversation = readConversationHeader(path);
+      const conversation = headerForPath(path);
       return conversation ? [[conversation.path, conversation] as const] : [];
     }));
     const parentCliPid = parentCli(row, byPid, cliPids);
     const herdrPane = parentCliPid === null ? herdrPaneFor(row, context.herdrAgents ?? null, byPid) : null;
-    const disk = diskPackage(executable, family, extension);
+    const packageKey = JSON.stringify([canonical ?? executable, family, extension]);
+    let disk = diskPackages.get(packageKey);
+    if (disk === undefined) {
+      disk = diskPackage(executable, canonical, family, extension);
+      diskPackages.set(packageKey, disk);
+    }
     const verifiedCurrent = currentPid === row.pid && currentConversation?.id === verifiedId
       && (family === "omo" || family === "omp" || family === "pi") ? currentConversation : null;
     if (verifiedCurrent) conversations.set(verifiedCurrent.path, verifiedCurrent);
@@ -482,7 +502,7 @@ export function externalSessions(installations: readonly Installation[], managed
       && Date.parse(owner.startedAt) === registeredStart
       && descriptors.get(owner.pid)?.sockets.includes(thread.socket) ? registered.engineVersion : null;
     if (thread) {
-      const header = readConversationHeader(thread.sessionPath);
+      const header = headerForPath(thread.sessionPath);
       if (header?.id === thread.sessionId) {
         // The live endpoint supersedes a launch argument after an in-TUI session switch.
         conversations.clear();
@@ -500,7 +520,7 @@ export function externalSessions(installations: readonly Installation[], managed
       cpuPercent: context.cpuPercent?.get(row.pid) ?? null,
       cpuQuiet: context.cpuQuiet?.get(row.pid) ?? null } } : {}),
     ...(parentCliPid !== null ? { parentCliPid } : {}),
-    catalogId: externalCatalogId(executable, family, catalog)??(!isSupportedCli(family)?catalogDefinitions.find(entry=>entry.id===family)?.id??null:null),
+    catalogId: externalCatalogId(executable, family, catalog, resolveExecutable)??(!isSupportedCli(family)?catalogDefinitions.find(entry=>entry.id===family)?.id??null:null),
     // Existing core Runtime.runningVersion is copied from installedVersion, and
     // display registry observations carry no version. Neither proves this process's
     // version; authenticated worker reads also require credentials outside this observer.

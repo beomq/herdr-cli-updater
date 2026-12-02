@@ -157,6 +157,8 @@ export type AppCommand =
   | { readonly kind:'default-plan';readonly catalogId:CatalogId;readonly installationId:string }
   | { readonly kind:'default-confirm';readonly jobId:string;readonly revision:number }
   | { readonly kind: "catalog-update-plan"; readonly catalogId: CatalogId }
+  | { readonly kind: "catalog-update"; readonly catalogId: CatalogId; readonly paneSessions?:PaneSessionPolicy|undefined }
+  | { readonly kind: "catalog-update-all"; readonly paneSessions?:PaneSessionPolicy|undefined }
   | { readonly kind: "catalog-check"; readonly catalogId: CatalogId }
   | { readonly kind: "catalog-check-all" }
   | { readonly kind: "catalog-update-all-plan" }

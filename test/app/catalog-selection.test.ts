@@ -74,6 +74,8 @@ test('selection changes management but not PATH and routes update only to that i
     await f.command({kind:'catalog-select',catalogId:'codex',installationId:f.b.instance.id});
     expect(f.entry()?.selectedInstallationId).toBe(f.b.instance.id);
     expect(f.entry()?.installations?.find(row=>row.id===f.a.instance.id)?.isDefault).toBe(true);
+    await f.command({kind:'catalog-check',catalogId:'codex'});await f.controller.settled();
+    expect(f.entry()?.lastCheck?.status).toBe('available');
     const planned=await f.command({kind:'catalog-update-plan',catalogId:'codex'});
     const job=planned.catalogUpdates?.[0];if(!job)throw new Error('missing plan');
     await f.command({kind:'catalog-update-confirm',jobId:job.id,revision:job.revision});await f.controller.settled();

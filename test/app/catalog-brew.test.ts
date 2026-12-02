@@ -6,11 +6,11 @@ import type { BrewTarget } from '../../src/app/catalog-brew';
 import { AppStore } from '../../src/app/store';
 import { createCatalogUpdates } from '../../src/app/catalog-updates';
 
-function fixture(kind:'formula'|'cask'='formula',splitRepository=false,sourceTap?:string) {
+function fixture(kind:'formula'|'cask'='formula',splitRepository=false,sourceTap?:string,initialVersion?:string) {
   const directory=realpathSync(mkdtempSync('/tmp/catalog-brew-')),home=join(directory,'home'),prefix=join(directory,'brew');
   const repository=splitRepository?join(prefix,'Homebrew'):prefix,manager=join(prefix,'bin/brew'),executable=join(prefix,'bin/codex');
   const control=join(directory,'control.json'),log=join(directory,'commands.jsonl');
-  const initial=kind==='formula'?'1.0.0_1':'1.0.0',latest=kind==='formula'?'2.0.0_2':'2.0.0';
+  const initial=initialVersion??(kind==='formula'?'1.0.0_1':'1.0.0'),latest=kind==='formula'?'2.0.0_2':'2.0.0';
   const payloadRoot=join(prefix,kind==='formula'?'Cellar':'Caskroom','codex',initial);
   const receipt=kind==='formula'?join(payloadRoot,'INSTALL_RECEIPT.json'):join(prefix,'Caskroom/codex/.metadata/INSTALL_RECEIPT.json');
   const definition=kind==='formula'?join(payloadRoot,'.brew/codex.rb'):join(prefix,'Caskroom/codex/.metadata',initial,'20261011000000.000/Casks/codex.json');
@@ -328,7 +328,7 @@ test('retains the complete cask build version while verifying the CLI release ve
   }finally{http.close();f.close();}
 });
 for(const kind of ['formula','cask'] as const)test(`catalog jobs preserve the actual ${kind} executor return through interrupted recovery`,async()=>{
-  const f=fixture(kind),version=kind==='formula'?f.latest:'2.0.0,42';
+  const f=fixture(kind,false,undefined,'1.0.0'),version=kind==='formula'?f.latest:'2.0.0,42';
   const http=latestResponse(kind==='formula'?f.latestData:{...f.latestData,version});
   const directory=join(f.directory,'state'),store=new AppStore(directory);
   try{
@@ -336,7 +336,8 @@ for(const kind of ['formula','cask'] as const)test(`catalog jobs preserve the ac
     if(kind==='cask')f.configure({version,binaryVersion:'2.0.0'});
     const updates=createCatalogUpdates({directory,home:f.home,path:f.options.path,store,guard:()=>{},changed:()=>{},installedChanged:()=>{},
       entries:()=>[{id:'codex',name:'Codex',description:{ko:'',en:''},executable:'codex',sourceUrl:'https://example.test',method:'brew',availability:'installable',reason:null,
-        installed:{path:f.executable,version:f.initial,managed:false}}]});
+        installed:{path:f.executable,version:f.initial,managed:false},
+        lastCheck:{status:'available',latestVersion:'2.0.0',checkedAt:1,failure:null}}]});
     // When the actual supported executor returns its package version.
     const plan=await updates.plan('codex','brew-contract');await updates.confirm(plan.id,plan.revision);await updates.settled();
     const completed=store.catalogUpdates()[0];if(!completed)throw new Error('missing_job');
